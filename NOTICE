@@ -1,0 +1,28 @@
+Styopify Desktop
+Copyright (C) 2026 Styopify Contributors
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License along with
+this program. If not, see <https://www.gnu.org/licenses/>.
+
+Upstream attribution
+--------------------
+
+Styopify is an independent desktop adaptation. It is not affiliated with,
+sponsored by, or endorsed by the authors of the upstream projects listed in
+THIRD_PARTY_NOTICES.md.
+
+Portions of the floating-lyrics pill geometry and colour logic are a TypeScript
+port of Mochy Android's `floating/PillLook.kt` (mochy-8.5.2), from Mochy Music
+(https://github.com/realidkroo/Mochy-Music), which is licensed under
+GPL-3.0-or-later. Other features and interface patterns were informed by the
+same upstream project. The upstream GPL-3.0 licence and attribution are
+preserved in this repository and in the packaged application notices.

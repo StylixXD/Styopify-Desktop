@@ -1,0 +1,205 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --styopify-bg: #f7f7f8;
+  --styopify-surface: #ffffff;
+  --styopify-surface-elevated: #efefF2;
+  --styopify-border: rgba(15, 23, 42, 0.09);
+  --styopify-text: #0f1115;
+  --styopify-text-muted: #5a606d;
+  --styopify-accent: #18181b;
+  --styopify-accent-ink: #ffffff;
+  --styopify-accent-soft: rgba(24, 24, 27, 0.12);
+  --styopify-ambient: #e4e4e7;
+  --styopify-radius: 14px;
+  --styopify-radius-sm: 10px;
+  --styopify-blur: 18px;
+  --styopify-anim-scale: 1;
+  --styopify-font-display: 'Bricolage Grotesque', 'Outfit', 'Plus Jakarta Sans', 'Noto Sans Arabic', system-ui, sans-serif;
+  --styopify-font-body: 'Plus Jakarta Sans', 'Noto Sans Arabic', system-ui, sans-serif;
+  --styopify-font-mono: 'JetBrains Mono', ui-monospace, monospace;
+}
+
+html.dark {
+  --styopify-bg: #070709;
+  --styopify-surface: #101014;
+  --styopify-surface-elevated: #18181f;
+  --styopify-border: rgba(255, 255, 255, 0.08);
+  --styopify-text: #f4f4f6;
+  --styopify-text-muted: #8f95a3;
+  --styopify-accent: #e4e4e7;
+  --styopify-accent-ink: #09090b;
+  --styopify-accent-soft: rgba(228, 228, 231, 0.14);
+}
+
+html.oled {
+  --styopify-bg: #000000;
+  --styopify-surface: #08080a;
+  --styopify-surface-elevated: #121216;
+  --styopify-border: rgba(255, 255, 255, 0.09);
+  --styopify-text: #fafafa;
+  --styopify-text-muted: #8a909e;
+  --styopify-accent: #e4e4e7;
+  --styopify-accent-ink: #09090b;
+  --styopify-accent-soft: rgba(228, 228, 231, 0.14);
+}
+
+html.reduced-motion *,
+html.reduced-motion *::before,
+html.reduced-motion *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
+
+body {
+  font-family: var(--styopify-font-body);
+  background-color: var(--styopify-bg);
+  color: var(--styopify-text);
+  overflow: hidden;
+}
+
+.font-display {
+  font-family: var(--styopify-font-display);
+}
+
+.font-mono-tabular {
+  font-family: var(--styopify-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.styopify-card {
+  border-radius: var(--styopify-radius);
+  background-color: var(--styopify-surface);
+  border: 1px solid var(--styopify-border);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+
+.styopify-glass {
+  backdrop-filter: blur(var(--styopify-blur)) saturate(145%);
+  -webkit-backdrop-filter: blur(var(--styopify-blur)) saturate(145%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 16px 40px -12px rgba(0, 0, 0, 0.45);
+}
+
+html.no-blur .styopify-glass,
+html.performance-mode .styopify-glass {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  box-shadow: none !important;
+}
+
+html.performance-mode .styopify-page-enter,
+html.performance-mode .styopify-vinyl-spinning {
+  animation: none !important;
+}
+
+html.performance-mode .styopify-transition {
+  transition-duration: 0.01ms !important;
+}
+
+html.performance-mode .styopify-card {
+  box-shadow: none !important;
+}
+
+.perf-row {
+  content-visibility: auto;
+  contain-intrinsic-size: 56px;
+}
+
+.styopify-transition {
+  transition-property: transform, opacity, background-color, border-color, color, box-shadow;
+  transition-duration: calc(200ms * var(--styopify-anim-scale));
+  transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.styopify-btn-accent {
+  background-color: var(--styopify-accent);
+  color: var(--styopify-accent-ink);
+}
+
+@keyframes styopify-page-enter {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.styopify-page-enter {
+  animation: styopify-page-enter calc(260ms * var(--styopify-anim-scale)) cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes styopify-vinyl-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.styopify-vinyl-spinning {
+  animation: styopify-vinyl-spin 14s linear infinite;
+}
+
+/* Custom sleek range sliders */
+input[type='range'].styopify-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type='range'].styopify-slider::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 9999px;
+  background: var(--styopify-border);
+}
+
+input[type='range'].styopify-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 13px;
+  height: 13px;
+  margin-top: -4.5px;
+  border-radius: 9999px;
+  background: var(--styopify-accent);
+  border: 2px solid var(--styopify-surface);
+  transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+input[type='range'].styopify-slider:hover::-webkit-slider-thumb {
+  transform: scale(1.18);
+}
+
+input[type='range'].styopify-slider:focus-visible {
+  outline: 2px solid var(--styopify-accent);
+  outline-offset: 4px;
+  border-radius: 6px;
+}
+
+/* Thin subtle desktop scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(161, 161, 170, 0.22);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(161, 161, 170, 0.42);
+}

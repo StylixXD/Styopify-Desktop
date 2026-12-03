@@ -1,0 +1,36 @@
+node_modules/
+dist/
+dist-server/
+dist-packages/
+release/
+coverage/
+*.log
+*.tsbuildinfo
+.DS_Store
+Thumbs.db
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+.styopify-vault.key
+.mochy-vault.key
+
+# Runtime data (never commit user libraries or databases)
+data/
+library-media/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite-journal
+*.part
+*.part_*
+
+# Generated release metadata
+SBOM.cdx.json
+SHA256SUMS.txt
+npm-audit.json
+
+# Editor and OS files
+.vscode/
+.idea/

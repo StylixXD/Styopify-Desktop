@@ -1,0 +1,59 @@
+name: Feature request
+description: Suggest a feature or improvement
+title: "[Feature]: "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Describe the problem you are trying to solve. Requests that depend on a
+        third-party service may not be implementable if the service has no
+        public API or its terms prohibit the use.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What is difficult or impossible today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: What would you like to happen?
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other approaches or workarounds you have tried.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Local library
+        - Online catalog / search
+        - Playback
+        - Audio Lab / DSP
+        - Lyrics / floating lyrics
+        - Downloads
+        - Playlists
+        - Integrations (Discord, scrobbling, accounts)
+        - Settings / customization
+        - Accessibility
+        - Documentation
+        - Packaging / platform support
+        - Other
+
+  - type: textarea
+    id: additional
+    attributes:
+      label: Additional context
+      description: Mockups, links, or examples. Do not attach copyrighted media or personal data.

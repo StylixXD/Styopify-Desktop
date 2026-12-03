@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/StylixXD/styopify-desktop/security/advisories/new
+    about: Report security issues privately. Do not open a public issue.
+  - name: Documentation
+    url: https://github.com/StylixXD/styopify-desktop/tree/main/docs
+    about: Installation, user guide, troubleshooting and known limitations.
+  - name: Questions and support
+    url: https://github.com/StylixXD/styopify-desktop/blob/main/SUPPORT.md
+    about: Read the support guide before opening an issue.

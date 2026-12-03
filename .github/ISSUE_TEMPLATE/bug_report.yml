@@ -1,0 +1,94 @@
+name: Bug report
+description: Report a reproducible problem with Styopify Desktop
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Do not include API keys, cookies, OAuth
+        tokens, databases or personal media. For security vulnerabilities, use
+        the private process in SECURITY.md instead.
+
+  - type: input
+    id: version
+    attributes:
+      label: Styopify version
+      description: The version shown in Settings or the release tag.
+      placeholder: "1.2.1"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: package
+    attributes:
+      label: Package type
+      options:
+        - Development build (npm run dev)
+        - Linux .deb
+        - Linux .rpm
+        - Linux AppImage
+        - Linux .tar.gz
+        - Windows installer
+        - Windows portable ZIP
+        - Built from source
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: "Ubuntu 24.04, Windows 11 23H2, Fedora 41..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Be specific. A minimal sequence is more useful than a long description.
+      placeholder: |
+        1. Open ...
+        2. Click ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behaviour
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: Remove secrets, tokens, cookies, file paths and account identifiers.
+      render: shell
+
+  - type: dropdown
+    id: fresh-data
+    attributes:
+      label: Does it reproduce with a fresh data directory?
+      options:
+        - "Yes"
+        - "No"
+        - "Not tested"
+        - "Not applicable"
+
+  - type: textarea
+    id: additional
+    attributes:
+      label: Additional context
+      description: Screenshots, DSP settings, provider, track type, or anything else that helps.

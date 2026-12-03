@@ -1,0 +1,112 @@
+appId: app.styopify.desktop
+productName: Styopify
+copyright: Copyright (c) 2026 Styopify Contributors (GPL-3.0-or-later)
+directories:
+  output: release
+  buildResources: build
+asar: false
+compression: normal
+npmRebuild: false
+electronLanguages:
+  - en-US
+files:
+  - dist/**/*
+  - dist-server/**/*
+  - electron/**/*
+  - build/icon.png
+  - package.json
+  - LICENSE
+  - NOTICE
+  - THIRD_PARTY_NOTICES.md
+  - PRIVACY.md
+  - "!node_modules/**"
+  - "!src/**"
+  - "!assets/**"
+  - "!docs/**"
+  - "!tests/**"
+  - "!scripts/**"
+  - "!.github/**"
+  - "!*.deb"
+  - "!*.rpm"
+  - "!*.AppImage"
+  - "!*.tar.gz"
+  - "!*.zip"
+  - "!*.exe"
+  - "!release/**"
+  - "!dist-packages/**"
+linux:
+  icon: build/icons
+  category: Audio;AudioVideo;Player;Music
+  executableName: styopify
+  artifactName: Styopify-${version}-linux-x64.${ext}
+  desktop:
+    entry:
+      Name: Styopify
+      GenericName: Music Player
+      Comment: Local-first desktop music player with online streaming, DSP Audio Lab, and synced lyrics
+      Icon: styopify
+      StartupWMClass: styopify
+      Terminal: "false"
+      Categories: Audio;AudioVideo;Player;Music;
+  maintainer: Styopify Contributors <StylixXD@users.noreply.github.com>
+  synopsis: Open-source desktop music player
+  description: Styopify is a local-first desktop music player with SQLite library management, online catalog streaming, dual-deck Web Audio DSP, and word-synced floating lyrics.
+  target:
+    - target: deb
+      arch:
+        - x64
+    - target: rpm
+      arch:
+        - x64
+    - target: AppImage
+      arch:
+        - x64
+    - target: tar.gz
+      arch:
+        - x64
+deb:
+  packageName: styopify
+  compression: gz
+  artifactName: Styopify-${version}-linux-x64.${ext}
+  depends:
+    - libgtk-3-0
+    - libnotify4
+    - libnss3
+    - libxss1
+    - libxtst6
+    - xdg-utils
+    - libatspi2.0-0
+    - libuuid1
+rpm:
+  packageName: styopify
+  artifactName: Styopify-${version}-linux-x64.${ext}
+  depends:
+    - gtk3
+    - libnotify
+    - nss
+    - libXScrnSaver
+    - libXtst
+    - xdg-utils
+    - at-spi2-core
+    - libuuid
+appImage:
+  artifactName: Styopify-${version}-linux-x64.${ext}
+win:
+  icon: build/icon.ico
+  signAndEditExecutable: false
+  artifactName: Styopify-${version}-win-${arch}.${ext}
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: zip
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Styopify
+  artifactName: Styopify-${version}-win-${arch}-setup.${ext}

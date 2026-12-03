@@ -1,0 +1,553 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Styopify Floating Lyrics</title>
+    <style>
+      * {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+      }
+      html,
+      body {
+        width: 100%;
+        height: 100%;
+        background: transparent;
+        font-family: 'Plus Jakarta Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
+        overflow: hidden;
+        user-select: none;
+      }
+      .pill-root {
+        width: 100%;
+        height: 100%;
+        padding: 10px;
+        display: flex;
+        align-items: center;
+        gap: 11px;
+        -webkit-app-region: drag;
+      }
+      .pill-root.dock-left {
+        flex-direction: row;
+      }
+      .pill-root.dock-right {
+        flex-direction: row-reverse;
+      }
+      .avatar-btn {
+        position: relative;
+        width: 54px;
+        height: 54px;
+        border-radius: 9999px;
+        border: 2px solid #f2c14e;
+        background: #18181b;
+        overflow: hidden;
+        flex-shrink: 0;
+        cursor: pointer;
+        box-shadow: 0 10px 24px rgba(0, 0, 0, 0.5);
+        -webkit-app-region: no-drag;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        transition: transform 160ms ease;
+      }
+      .avatar-btn.rounded {
+        border-radius: 16px;
+      }
+      .avatar-btn:hover {
+        transform: scale(1.05);
+      }
+      .avatar-img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        display: none;
+      }
+      .avatar-img.visible {
+        display: block;
+      }
+      .avatar-fallback {
+        font-size: 18px;
+        font-weight: 800;
+        color: #f4f4f6;
+      }
+      .bubble {
+        position: relative;
+        flex: 1;
+        min-width: 0;
+        border-radius: 22px;
+        background: #f2c14e;
+        color: #0d0d0e;
+        padding: 11px 15px;
+        box-shadow: 0 14px 32px rgba(0, 0, 0, 0.45);
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        transition: padding 180ms ease;
+      }
+      .pill-root.hovered .bubble {
+        padding: 10px 15px 9px;
+      }
+      .pill-root.collapsed .bubble {
+        display: none;
+      }
+      .tail {
+        position: absolute;
+        top: 50%;
+        width: 12px;
+        height: 18px;
+        pointer-events: none;
+      }
+      .pill-root.dock-left .tail {
+        left: -10px;
+        transform: translateY(-50%) scaleX(-1);
+      }
+      .pill-root.dock-right .tail {
+        right: -10px;
+        transform: translateY(-50%);
+      }
+      .active-line {
+        font-size: 15px;
+        font-weight: 800;
+        line-height: 1.24;
+        letter-spacing: -0.015em;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .next-line {
+        font-size: 11.5px;
+        font-weight: 600;
+        margin-top: 2px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .dots {
+        display: none;
+        align-items: center;
+        gap: 6px;
+        height: 20px;
+      }
+      .dots.visible {
+        display: flex;
+      }
+      .dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 9999px;
+        animation: bounce 1.1s infinite ease-in-out;
+      }
+      .pill-root.paused .dot {
+        animation-play-state: paused;
+      }
+      .dot:nth-child(2) {
+        animation-delay: 0.16s;
+      }
+      .dot:nth-child(3) {
+        animation-delay: 0.32s;
+      }
+      @keyframes bounce {
+        0%, 80%, 100% {
+          transform: translateY(0);
+          opacity: 0.45;
+        }
+        40% {
+          transform: translateY(-4px);
+          opacity: 1;
+        }
+      }
+      /* Hover-only controls tray: hidden cleanly when pointer is not hovering */
+      .hover-tray {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        max-height: 0;
+        opacity: 0;
+        margin-top: 0;
+        overflow: hidden;
+        pointer-events: none;
+        transform: translateY(3px);
+        transition:
+          max-height 180ms ease,
+          opacity 160ms ease,
+          margin-top 180ms ease,
+          transform 160ms ease;
+      }
+      .pill-root.hovered .hover-tray {
+        max-height: 44px;
+        opacity: 1;
+        margin-top: 7px;
+        pointer-events: auto;
+        transform: translateY(0);
+      }
+      .controls {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        -webkit-app-region: no-drag;
+      }
+      .btn-group {
+        display: flex;
+        align-items: center;
+        gap: 3px;
+      }
+      .ctrl-btn {
+        border: none;
+        background: transparent;
+        color: inherit;
+        width: 24px;
+        height: 24px;
+        border-radius: 9999px;
+        cursor: pointer;
+        font-size: 12px;
+        font-weight: 700;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .ctrl-btn:hover {
+        background: rgba(0, 0, 0, 0.14);
+      }
+      .play-btn {
+        width: 26px;
+        height: 26px;
+        border-radius: 9999px;
+      }
+      .progress-track {
+        width: 100%;
+        height: 3px;
+        border-radius: 9999px;
+        overflow: hidden;
+        cursor: pointer;
+        -webkit-app-region: no-drag;
+      }
+      .progress-fill {
+        height: 100%;
+        width: 0%;
+        border-radius: 9999px;
+        transition: width 150ms linear;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root" class="pill-root dock-right paused" data-controls-visible="false">
+      <button id="avatar-btn" class="avatar-btn" title="Click to collapse/expand · Right-click for menu">
+        <img id="art" class="avatar-img" alt="" />
+        <span id="art-fallback" class="avatar-fallback">♪</span>
+      </button>
+
+      <div id="bubble" class="bubble">
+        <svg class="tail" viewBox="0 0 12 18" aria-hidden="true">
+          <path id="tail-path" d="M0 1 C4 4, 9 7.5, 12 9 C9 10.5, 4 14, 0 17 Z" fill="#f2c14e" />
+        </svg>
+
+        <div>
+          <div id="dots" class="dots">
+            <span class="dot"></span>
+            <span class="dot"></span>
+            <span class="dot"></span>
+          </div>
+          <div id="line" class="active-line">Waiting for playback...</div>
+          <div id="next" class="next-line">Play any track in Styopify</div>
+        </div>
+
+        <div id="hover-tray" class="hover-tray" aria-hidden="true">
+          <div id="progress-track" class="progress-track">
+            <div id="progress-fill" class="progress-fill"></div>
+          </div>
+
+          <div class="controls">
+            <div class="btn-group">
+              <button id="btn-prev" class="ctrl-btn" title="Previous" aria-label="Previous">⏮</button>
+              <button id="btn-play" class="ctrl-btn play-btn" title="Play / Pause" aria-label="Play or Pause">▶</button>
+              <button id="btn-next" class="ctrl-btn" title="Next" aria-label="Next">⏭</button>
+            </div>
+            <div class="btn-group">
+              <button id="btn-open" class="ctrl-btn" title="Open Styopify" aria-label="Open Styopify">↗</button>
+              <button id="btn-hide" class="ctrl-btn" title="Hide Bubble" aria-label="Hide Floating Lyrics">×</button>
+              <button id="btn-quit" class="ctrl-btn" title="Quit Styopify" aria-label="Quit Styopify">⏻</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script>
+      function hexToRgb(hex) {
+        const clean = (hex || '#f2c14e').replace('#', '').trim();
+        const full = clean.length === 3 ? clean.split('').map((c) => c + c).join('') : clean.padEnd(6, '0').slice(0, 6);
+        const n = parseInt(full, 16);
+        if (Number.isNaN(n)) return [242, 193, 78];
+        return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+      }
+      function lum(r, g, b) {
+        const f = (v) => {
+          const s = v / 255;
+          return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+        };
+        return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+      }
+      function contrast(rgb1, rgb2) {
+        const l1 = lum(rgb1[0], rgb1[1], rgb1[2]);
+        const l2 = lum(rgb2[0], rgb2[1], rgb2[2]);
+        return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+      }
+      function computePillLook(accentHex) {
+        const darkInk = [13, 13, 14];
+        const lightInk = [255, 255, 255];
+        let bg = hexToRgb(accentHex);
+        const useDark = contrast(bg, darkInk) >= contrast(bg, lightInk);
+        const inkRgb = useDark ? darkInk : lightInk;
+        const nudge = useDark ? [255, 255, 255] : [13, 13, 14];
+        for (let i = 0; i < 12 && contrast(bg, inkRgb) < 4.5; i++) {
+          bg = [
+            Math.round(bg[0] + (nudge[0] - bg[0]) * 0.1),
+            Math.round(bg[1] + (nudge[1] - bg[1]) * 0.1),
+            Math.round(bg[2] + (nudge[2] - bg[2]) * 0.1),
+          ];
+        }
+        const inkHex = useDark ? '#0D0D0E' : '#FFFFFF';
+        return {
+          bg: `rgb(${bg[0]}, ${bg[1]}, ${bg[2]})`,
+          ink: inkHex,
+          soft: `rgba(${inkRgb[0]}, ${inkRgb[1]}, ${inkRgb[2]}, 0.62)`,
+          waiting: `rgba(${inkRgb[0]}, ${inkRgb[1]}, ${inkRgb[2]}, 0.44)`,
+          track: `rgba(${inkRgb[0]}, ${inkRgb[1]}, ${inkRgb[2]}, 0.20)`,
+        };
+      }
+
+      function parseLines(raw) {
+        if (!raw) return [];
+        const out = [];
+        for (const row of raw.split(/\r?\n/)) {
+          const m = row.match(/^\[(\d+):(\d+(?:\.\d+)?)\](.*)$/);
+          if (m) {
+            const sec = parseInt(m[1], 10) * 60 + parseFloat(m[2]);
+            const text = m[3].replace(/<\d+:\d+(?:\.\d+)?>/g, '').trim();
+            if (text) out.push({ sec, text });
+          }
+        }
+        return out.sort((a, b) => a.sec - b.sec);
+      }
+
+      let collapsed = false;
+      let latestDuration = 0;
+      let leaveTimer = null;
+
+      // Caching to avoid re-parsing lyrics and recomputing contrast on every playback tick
+      let cachedAccent = '';
+      let cachedLyricsKey = '';
+      let cachedLines = [];
+      let state = {
+        trackId: '',
+        title: '',
+        artist: '',
+        artworkUrl: '',
+        lyricsRaw: '',
+        accentColor: '#f2c14e',
+        opacity: 0.96,
+        radius: 22,
+        shape: 'circle',
+        offsetMs: 0,
+        dockSide: 'right',
+        currentTime: 0,
+        duration: 0,
+        isPlaying: false,
+      };
+      let lastRenderedPrimary = '';
+      let lastRenderedSecondary = '';
+      let lastRenderedDots = false;
+
+      const rootEl = document.getElementById('root');
+      const avatarBtn = document.getElementById('avatar-btn');
+      const bubbleEl = document.getElementById('bubble');
+      const tailPath = document.getElementById('tail-path');
+      const artEl = document.getElementById('art');
+      const artFallback = document.getElementById('art-fallback');
+      const lineEl = document.getElementById('line');
+      const nextEl = document.getElementById('next');
+      const dotsEl = document.getElementById('dots');
+      const hoverTrayEl = document.getElementById('hover-tray');
+      const playBtn = document.getElementById('btn-play');
+      const progressTrack = document.getElementById('progress-track');
+      const progressFill = document.getElementById('progress-fill');
+
+      function setHovered(next) {
+        rootEl.classList.toggle('hovered', next);
+        rootEl.setAttribute('data-controls-visible', next ? 'true' : 'false');
+        hoverTrayEl.setAttribute('aria-hidden', next ? 'false' : 'true');
+      }
+
+      rootEl.addEventListener('mouseenter', () => {
+        if (leaveTimer) {
+          clearTimeout(leaveTimer);
+          leaveTimer = null;
+        }
+        setHovered(true);
+      });
+
+      rootEl.addEventListener('mouseleave', () => {
+        if (leaveTimer) clearTimeout(leaveTimer);
+        leaveTimer = setTimeout(() => {
+          leaveTimer = null;
+          setHovered(false);
+        }, 220);
+      });
+
+      avatarBtn.addEventListener('click', () => {
+        collapsed = !collapsed;
+        rootEl.classList.toggle('collapsed', collapsed);
+        window.styopifyDesktop?.resizeFloatingLyricsWindow?.(
+          collapsed ? { width: 76, height: 76 } : { width: 430, height: 132 }
+        );
+      });
+
+      window.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        window.styopifyDesktop?.sendFloatingLyricsControl?.({ type: 'context-menu' });
+      });
+
+      document.getElementById('btn-prev').addEventListener('click', () => {
+        window.styopifyDesktop?.sendFloatingLyricsControl?.({ type: 'prev' });
+      });
+      playBtn.addEventListener('click', () => {
+        window.styopifyDesktop?.sendFloatingLyricsControl?.({ type: 'play-pause' });
+      });
+      document.getElementById('btn-next').addEventListener('click', () => {
+        window.styopifyDesktop?.sendFloatingLyricsControl?.({ type: 'next' });
+      });
+      document.getElementById('btn-open').addEventListener('click', () => {
+        window.styopifyDesktop?.sendFloatingLyricsControl?.({ type: 'restore-main' });
+      });
+      document.getElementById('btn-hide').addEventListener('click', () => {
+        window.styopifyDesktop?.sendFloatingLyricsControl?.({ type: 'hide-bubble' });
+      });
+      document.getElementById('btn-quit').addEventListener('click', () => {
+        window.styopifyDesktop?.sendFloatingLyricsControl?.({ type: 'quit-app' });
+      });
+      progressTrack.addEventListener('click', (e) => {
+        if (!latestDuration) return;
+        const rect = progressTrack.getBoundingClientRect();
+        const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+        window.styopifyDesktop?.sendFloatingLyricsControl?.({
+          type: 'seek',
+          timeSec: ratio * latestDuration,
+        });
+      });
+
+      window.styopifyDesktop?.onDockSideUpdate?.((side) => {
+        state.dockSide = side;
+        rootEl.classList.toggle('dock-left', side === 'left');
+        rootEl.classList.toggle('dock-right', side !== 'left');
+      });
+
+      function applyStyleIfNeeded() {
+        const accent = state.accentColor || '#f2c14e';
+        if (accent !== cachedAccent) {
+          cachedAccent = accent;
+          const look = computePillLook(accent);
+          bubbleEl.style.background = look.bg;
+          bubbleEl.style.color = look.ink;
+          tailPath.setAttribute('fill', look.bg);
+          avatarBtn.style.borderColor = look.bg;
+          playBtn.style.background = look.ink;
+          playBtn.style.color = look.bg;
+          progressTrack.style.background = look.track;
+          progressFill.style.background = look.ink;
+          nextEl.style.color = look.waiting;
+          dotsEl.querySelectorAll('.dot').forEach((d) => (d.style.background = look.ink));
+        }
+
+        avatarBtn.classList.toggle('rounded', state.shape === 'rounded');
+        if (typeof state.opacity === 'number') {
+          rootEl.style.opacity = String(Math.max(0.55, Math.min(1, state.opacity)));
+        }
+        if (typeof state.radius === 'number') {
+          bubbleEl.style.borderRadius = `${Math.max(14, Math.min(30, state.radius))}px`;
+        }
+        if (state.dockSide) {
+          rootEl.classList.toggle('dock-left', state.dockSide === 'left');
+          rootEl.classList.toggle('dock-right', state.dockSide !== 'left');
+        }
+      }
+
+      window.styopifyDesktop?.onFloatingLyricsUpdate?.((patch) => {
+        if (!patch || typeof patch !== 'object') return;
+        state = { ...state, ...patch };
+
+        applyStyleIfNeeded();
+
+        rootEl.classList.toggle('paused', !state.isPlaying);
+        playBtn.textContent = state.isPlaying ? '⏸' : '▶';
+
+        if (state.artworkUrl) {
+          if (artEl.getAttribute('src') !== state.artworkUrl) {
+            artEl.setAttribute('src', state.artworkUrl);
+          }
+          artEl.classList.add('visible');
+          artFallback.style.display = 'none';
+        } else {
+          artEl.classList.remove('visible');
+          artFallback.style.display = 'block';
+        }
+
+        latestDuration = Number(state.duration || 0);
+        if (latestDuration > 0) {
+          const pct = Math.max(0, Math.min(100, ((state.currentTime || 0) / latestDuration) * 100));
+          progressFill.style.width = `${pct.toFixed(2)}%`;
+        } else {
+          progressFill.style.width = '0%';
+        }
+
+        const nextLyricsKey = `${state.trackId || ''}|${state.lyricsRaw || ''}`;
+        if (nextLyricsKey !== cachedLyricsKey) {
+          cachedLyricsKey = nextLyricsKey;
+          cachedLines = parseLines(state.lyricsRaw || '');
+        }
+
+        let showDots = false;
+        let primaryText = '';
+        let secondaryText = '';
+
+        if (cachedLines.length === 0) {
+          primaryText = state.title || 'Waiting for playback...';
+          secondaryText = state.artist
+            ? `No synced lyrics · ${state.artist}`
+            : 'Play any track in Styopify';
+        } else {
+          const t = (state.currentTime || 0) + (state.offsetMs || 0) / 1000;
+          if (t < Math.max(0, cachedLines[0].sec - 0.15)) {
+            showDots = true;
+            secondaryText = cachedLines[0].text;
+          } else {
+            let idx = -1;
+            for (let i = 0; i < cachedLines.length; i++) {
+              if (cachedLines[i].sec <= t) idx = i;
+              else break;
+            }
+            const active = idx >= 0 ? cachedLines[idx] : cachedLines[0];
+            const next = idx >= 0 && idx + 1 < cachedLines.length ? cachedLines[idx + 1] : null;
+            primaryText = active.text;
+            secondaryText = next ? next.text : `${state.title || ''} · ${state.artist || ''}`;
+          }
+        }
+
+        if (showDots !== lastRenderedDots) {
+          lastRenderedDots = showDots;
+          dotsEl.classList.toggle('visible', showDots);
+          lineEl.style.display = showDots ? 'none' : 'block';
+        }
+        if (!showDots && primaryText !== lastRenderedPrimary) {
+          lastRenderedPrimary = primaryText;
+          lineEl.textContent = primaryText;
+        }
+        if (secondaryText !== lastRenderedSecondary) {
+          lastRenderedSecondary = secondaryText;
+          nextEl.textContent = secondaryText;
+        }
+      });
+    </script>
+  </body>
+</html>
