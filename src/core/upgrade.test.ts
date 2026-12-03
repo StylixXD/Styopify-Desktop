@@ -88,7 +88,7 @@ test('LocalDiscordRpcClient honors pause clear grace period and cancels clear on
     conn.on('error', () => {});
     let buf: Buffer = Buffer.alloc(0);
     conn.on('data', (chunk) => {
-      buf = Buffer.concat([buf, chunk]);
+      buf = Buffer.concat([buf, typeof chunk === 'string' ? Buffer.from(chunk) : chunk]);
       const { frames, remainder } = decodeIpcFrames(buf);
       buf = remainder;
       for (const frame of frames) {

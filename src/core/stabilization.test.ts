@@ -511,7 +511,7 @@ test('LocalDiscordRpcClient completes real Unix socket handshake READY and SET_A
     });
     let buf: Buffer = Buffer.alloc(0);
     conn.on('data', (chunk) => {
-      buf = Buffer.concat([buf, chunk]);
+      buf = Buffer.concat([buf, typeof chunk === 'string' ? Buffer.from(chunk) : chunk]);
       const { frames, remainder } = decodeIpcFrames(buf);
       buf = remainder;
       for (const frame of frames) {
@@ -612,7 +612,7 @@ test('LocalDiscordRpcClient detects SET_ACTIVITY schema errors, falls back when 
     conn.on('error', () => {});
     let buf: Buffer = Buffer.alloc(0);
     conn.on('data', (chunk) => {
-      buf = Buffer.concat([buf, chunk]);
+      buf = Buffer.concat([buf, typeof chunk === 'string' ? Buffer.from(chunk) : chunk]);
       const { frames, remainder } = decodeIpcFrames(buf);
       buf = remainder;
       for (const frame of frames) {
