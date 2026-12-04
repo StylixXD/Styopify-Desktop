@@ -29,6 +29,10 @@ Styopify pairs a SQLite-backed local audio library with online catalog search, a
 | --- | --- |
 | ![Lyrics Studio](assets/screenshots/lyrics.png) | ![Settings](assets/screenshots/settings.png) |
 
+| Customization | Integrations |
+| --- | --- |
+| ![Customization](assets/screenshots/customization.png) | ![Integrations](assets/screenshots/integrations.png) |
+
 ## Features
 
 - **Local Music Library:** Import single tracks, folders, or drag-and-drop directories in either **Index in Place** (watched folders without copying files) or **Copy to Managed Library** mode. Streams MP3, FLAC, WAV, M4A, AAC, OGG, Opus, AIFF, ALAC, and WebM via HTTP Range requests with metadata and embedded cover extraction (`music-metadata`) stored in `node:sqlite`.
