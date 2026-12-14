@@ -8,7 +8,13 @@ import {
   classifyStreamOrDownloadError,
   isStreamUrlExpired,
   redactSensitiveUrl,
+  shouldAttemptBoundedRefresh,
 } from '../core/errorHandling';
+import {
+  buildContinuationRangeHeader,
+  evaluateTransferCompletion,
+  evaluateUpstreamStreamHeaders,
+} from '../core/streamIntegrity';
 import {
   isPathConfined,
   MEDIA_STREAM_HOSTS,
@@ -31,7 +37,12 @@ import {
 } from './db';
 import { detectFfmpegRuntime, selectDownloadStrategy, type DownloadStrategy } from './ffmpegRuntime';
 import { indexAudioFile } from './libraryScanner';
-import { resolveSpotdlPlayableStream } from './providers/spotdl';
+import {
+  fetchMediaWithSafeRedirects,
+  invalidateResolvedPlayableCache,
+  resolveSpotdlPlayableStream,
+  type ResolvedFallbackSource,
+} from './providers/spotdl';
 
 const activeProcesses = new Map<string, ChildProcess>();
 const inFlightKeyToJobId = new Map<string, string>();
@@ -341,6 +352,7 @@ async function executeDownloadJob(
     encryptedMediaUrl: row.encrypted_media_url ? String(row.encrypted_media_url) : undefined,
     provider: row.provider ? String(row.provider) : undefined,
     targetBitrate: encodeKbps,
+    purpose: 'download',
   });
 
   if (!resolved.ok || !resolved.upstreamUrl) {
@@ -368,180 +380,267 @@ async function executeDownloadJob(
   const cover = await fetchCoverArtTemp(artworkUrl);
 
   const runCandidateDownload = async (
-    candidate: { url: string; mimeType?: string; userAgent?: string; isHls?: boolean },
+    candidate: ResolvedFallbackSource,
     strategy: Exclude<DownloadStrategy, { mode: 'unavailable' }>,
     partPath: string
   ): Promise<void> => {
-    if (isStreamUrlExpired(candidate.url, 30)) {
-      throw new Error('STREAM_URL_EXPIRED: Signed stream URL expired prior to download.');
-    }
-    const check = validateSafeExternalUrl(candidate.url, MEDIA_STREAM_HOSTS);
-    if (!check.ok) {
-      throw new Error(check.reason || 'Stream host blocked.');
+    const rawPartPath = path.resolve(downloadsDir, `.raw_${id}.part`);
+    if (!isPathConfined(LIBRARY_ROOT, rawPartPath, path.sep)) {
+      throw new Error('Temp download path failed library confinement check.');
     }
 
     const ua =
       candidate.userAgent ||
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36';
-    const isGoogleVideo = /googlevideo\.com/i.test(candidate.url);
+    const isHls = Boolean(candidate.isHls) || candidate.url.includes('.m3u8');
 
-    if (strategy.mode === 'direct-save') {
-      updateJob(db, id, { status: 'downloading', progressPct: 35 });
-      const headers: Record<string, string> = { 'User-Agent': ua };
-      if (isGoogleVideo) {
-        headers.Origin = 'https://www.youtube.com';
-        headers.Referer = 'https://www.youtube.com/';
-      }
-      const res = await fetch(candidate.url, { headers, signal: AbortSignal.timeout(110_000) });
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status} while downloading media stream`);
-      }
-      const ct = (res.headers.get('content-type') || '').toLowerCase();
-      if (ct.includes('text/html') || ct.includes('application/json')) {
-        throw new Error('Upstream returned non-audio content instead of an audio stream.');
-      }
-      const contentLength = Number(res.headers.get('content-length') || 0);
-      if (res.body) {
-        const ws = fs.createWriteStream(partPath);
-        const reader = res.body.getReader();
+    try {
+      let inputSource = candidate.url;
+
+      // Download non-HLS media via Node first (same DNS/TLS/IP stack + manual SSRF redirect check)
+      // before local FFmpeg transcode/tag, avoiding remote FFmpeg HTTP 403/header failures.
+      if (!isHls) {
+        updateJob(db, id, { status: 'downloading', progressPct: 20 });
+        const { response: res, finalUrl } = await fetchMediaWithSafeRedirects({
+          url: candidate.url,
+          userAgent: ua,
+          requiresOriginHeaders: candidate.requiresOriginHeaders,
+          timeoutMs: 110_000,
+          allow429Retry: true,
+        });
+        const firstHeaders: Record<string, string | undefined> = {};
+        res.headers.forEach((v, k) => {
+          firstHeaders[k] = v;
+        });
+        const firstEval = evaluateUpstreamStreamHeaders({
+          status: res.status,
+          headers: firstHeaders,
+          fallbackMime: candidate.mimeType,
+        });
+        if (!firstEval.ok) {
+          throw new Error(firstEval.reason);
+        }
+
+        const saveTarget = strategy.mode === 'direct-save' ? partPath : rawPartPath;
+        const expectedTotalBytes = firstEval.expectedBytes;
+        const progressEnd = strategy.mode === 'direct-save' ? 96 : 64;
         let written = 0;
-        try {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (value) {
-              ws.write(Buffer.from(value));
-              written += value.length;
-              if (contentLength > 0) {
-                const pct = Math.min(96, 35 + (written / contentLength) * 60);
-                updateJob(db, id, { progressPct: pct });
+
+        const appendResponseToFile = async (resp: Response, appendMode: boolean): Promise<boolean> => {
+          if (resp.body) {
+            const ws = fs.createWriteStream(saveTarget, { flags: appendMode ? 'a' : 'w' });
+            const reader = resp.body.getReader();
+            let streamErrored = false;
+            try {
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (value) {
+                  ws.write(Buffer.from(value));
+                  written += value.length;
+                  if (expectedTotalBytes && expectedTotalBytes > 0) {
+                    const pct = Math.min(progressEnd, 20 + (written / expectedTotalBytes) * (progressEnd - 20));
+                    updateJob(db, id, { progressPct: pct });
+                  }
+                }
               }
+              await new Promise<void>((resEnd, rejEnd) => {
+                ws.end(() => resEnd());
+                ws.on('error', rejEnd);
+              });
+            } catch {
+              streamErrored = true;
+              ws.destroy();
             }
+            return streamErrored;
+          } else {
+            const buf = Buffer.from(await resp.arrayBuffer());
+            if (appendMode) {
+              fs.appendFileSync(saveTarget, buf);
+            } else {
+              fs.writeFileSync(saveTarget, buf);
+            }
+            written += buf.length;
+            return false;
           }
-          await new Promise<void>((resEnd, rejEnd) => {
-            ws.end(() => resEnd());
-            ws.on('error', rejEnd);
+        };
+
+        let legErrored = await appendResponseToFile(res, false);
+        for (
+          let resumeTry = 0;
+          resumeTry < 2 &&
+          firstEval.supportsRanges &&
+          expectedTotalBytes !== null &&
+          written > 0 &&
+          written < expectedTotalBytes &&
+          !isStreamUrlExpired(finalUrl, 10);
+          resumeTry++
+        ) {
+          const rangeHdr = buildContinuationRangeHeader(written, expectedTotalBytes - 1);
+          const { response: contRes } = await fetchMediaWithSafeRedirects({
+            url: finalUrl,
+            userAgent: ua,
+            requiresOriginHeaders: candidate.requiresOriginHeaders,
+            rangeHeader: rangeHdr,
+            timeoutMs: 90_000,
+            allow429Retry: true,
           });
-        } catch (err) {
-          ws.destroy();
-          throw err;
+          const contHeaders: Record<string, string | undefined> = {};
+          contRes.headers.forEach((v, k) => {
+            contHeaders[k] = v;
+          });
+          const contEval = evaluateUpstreamStreamHeaders({
+            status: contRes.status,
+            headers: contHeaders,
+            requestedRange: rangeHdr,
+            requestedOffset: written,
+            fallbackMime: candidate.mimeType,
+          });
+          if (!contEval.ok || contEval.status !== 206) {
+            legErrored = true;
+            break;
+          }
+          legErrored = await appendResponseToFile(contRes, true);
         }
-        if (written < 2048) {
-          throw new Error('Downloaded audio file was empty or incomplete.');
+
+        const completion = evaluateTransferCompletion({
+          expectedBytes: expectedTotalBytes,
+          bytesReceived: written,
+          upstreamErrored: legErrored,
+        });
+        if (!completion.complete || written < 2048) {
+          try {
+            if (fs.existsSync(saveTarget)) fs.unlinkSync(saveTarget);
+          } catch {
+            // ignore cleanup failure
+          }
+          throw new Error(
+            `PREMATURE_EOF: Incomplete transfer (${written}${expectedTotalBytes ? ` of ${expectedTotalBytes}` : ''} bytes)`
+          );
         }
-      } else {
-        const buf = Buffer.from(await res.arrayBuffer());
-        if (buf.length < 2048) {
-          throw new Error('Downloaded audio file was empty or incomplete.');
+
+        if (strategy.mode === 'direct-save') {
+          return;
         }
-        fs.writeFileSync(partPath, buf);
+        inputSource = rawPartPath;
       }
-      return;
-    }
 
-    updateJob(db, id, { status: 'encoding', progressPct: 28 });
-    const args: string[] = [
-      '-y',
-      '-hide_banner',
-      '-loglevel',
-      'error',
-      '-progress',
-      'pipe:1',
-      '-user_agent',
-      ua,
-    ];
-    if (isGoogleVideo) {
-      args.push('-headers', 'Origin: https://www.youtube.com\r\nReferer: https://www.youtube.com/\r\n');
-    }
-    args.push('-i', candidate.url);
-
-    if (strategy.mode === 'ffmpeg-mp3') {
-      if (cover) {
-        args.push('-i', cover.tempPath, '-map', '0:a', '-map', '1:v', '-c:v', 'mjpeg', '-disposition:v', 'attached_pic');
-      } else {
-        args.push('-vn');
+      if (strategy.mode === 'direct-save') {
+        throw new Error('HLS streams require FFmpeg transcoding.');
       }
-      args.push(
-        '-c:a',
-        'libmp3lame',
-        '-b:a',
-        `${encodeKbps}k`,
-        '-id3v2_version',
-        '3',
-        '-metadata',
-        `title=${title.slice(0, 140)}`,
-        '-metadata',
-        `artist=${artist.slice(0, 140)}`,
-        '-metadata',
-        `album=${album.slice(0, 140)}`,
-        partPath
-      );
-    } else if (strategy.mode === 'ffmpeg-aac') {
-      args.push(
-        '-vn',
-        '-c:a',
-        'aac',
-        '-b:a',
-        `${encodeKbps}k`,
-        '-metadata',
-        `title=${title.slice(0, 140)}`,
-        '-metadata',
-        `artist=${artist.slice(0, 140)}`,
-        '-metadata',
-        `album=${album.slice(0, 140)}`,
-        partPath
-      );
-    } else {
-      args.push(
-        '-vn',
-        '-c:a',
-        'copy',
-        '-metadata',
-        `title=${title.slice(0, 140)}`,
-        '-metadata',
-        `artist=${artist.slice(0, 140)}`,
-        '-metadata',
-        `album=${album.slice(0, 140)}`,
-        partPath
-      );
-    }
 
-    await new Promise<void>((resolve, reject) => {
-      const child = spawn(strategy.ffmpegPath, args, { shell: false });
-      activeProcesses.set(id, child);
-      let stderr = '';
-      const timer = setTimeout(() => {
-        child.kill('SIGKILL');
-        reject(new Error('Audio encoding timed out.'));
-      }, 110000);
-
-      child.stdout.on('data', (chunk: Buffer) => {
-        const text = chunk.toString('utf8');
-        const match = text.match(/out_time_us=(\d+)/);
-        if (match) {
-          const outSec = Number(match[1]) / 1_000_000;
-          const pct = Math.min(96, 30 + (outSec / Math.max(30, durationHintSec)) * 66);
-          updateJob(db, id, { progressPct: pct });
+      updateJob(db, id, { status: 'encoding', progressPct: isHls ? 28 : 66 });
+      const args: string[] = [
+        '-y',
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-progress',
+        'pipe:1',
+      ];
+      if (isHls) {
+        args.push('-user_agent', ua);
+        if (/googlevideo\.com/i.test(candidate.url) && candidate.requiresOriginHeaders) {
+          args.push('-headers', 'Origin: https://www.youtube.com\r\nReferer: https://www.youtube.com/\r\n');
         }
-      });
-      child.stderr.on('data', (chunk: Buffer) => {
-        stderr += chunk.toString('utf8');
-      });
-      child.on('error', (err) => {
-        clearTimeout(timer);
-        reject(err);
-      });
-      child.on('close', (code) => {
-        clearTimeout(timer);
-        activeProcesses.delete(id);
-        const validFile = fs.existsSync(partPath) && fs.statSync(partPath).size >= 2048;
-        if (code === 0 && validFile) {
-          resolve();
+      }
+      args.push('-i', inputSource);
+
+      if (strategy.mode === 'ffmpeg-mp3') {
+        if (cover) {
+          args.push('-i', cover.tempPath, '-map', '0:a', '-map', '1:v', '-c:v', 'mjpeg', '-disposition:v', 'attached_pic');
         } else {
-          reject(new Error(stderr.trim() || `Encoder exited with status ${code}`));
+          args.push('-vn');
         }
+        args.push(
+          '-c:a',
+          'libmp3lame',
+          '-b:a',
+          `${encodeKbps}k`,
+          '-id3v2_version',
+          '3',
+          '-metadata',
+          `title=${title.slice(0, 140)}`,
+          '-metadata',
+          `artist=${artist.slice(0, 140)}`,
+          '-metadata',
+          `album=${album.slice(0, 140)}`,
+          partPath
+        );
+      } else if (strategy.mode === 'ffmpeg-aac') {
+        args.push(
+          '-vn',
+          '-c:a',
+          'aac',
+          '-b:a',
+          `${encodeKbps}k`,
+          '-metadata',
+          `title=${title.slice(0, 140)}`,
+          '-metadata',
+          `artist=${artist.slice(0, 140)}`,
+          '-metadata',
+          `album=${album.slice(0, 140)}`,
+          partPath
+        );
+      } else {
+        args.push(
+          '-vn',
+          '-c:a',
+          'copy',
+          '-metadata',
+          `title=${title.slice(0, 140)}`,
+          '-metadata',
+          `artist=${artist.slice(0, 140)}`,
+          '-metadata',
+          `album=${album.slice(0, 140)}`,
+          partPath
+        );
+      }
+
+      await new Promise<void>((resolve, reject) => {
+        const child = spawn(strategy.ffmpegPath, args, { shell: false });
+        activeProcesses.set(id, child);
+        let stderr = '';
+        const timer = setTimeout(() => {
+          child.kill('SIGKILL');
+          reject(new Error('Audio encoding timed out.'));
+        }, 110000);
+
+        child.stdout.on('data', (chunk: Buffer) => {
+          const text = chunk.toString('utf8');
+          const match = text.match(/out_time_us=(\d+)/);
+          if (match) {
+            const outSec = Number(match[1]) / 1_000_000;
+            const basePct = isHls ? 30 : 66;
+            const pct = Math.min(96, basePct + (outSec / Math.max(30, durationHintSec)) * (96 - basePct));
+            updateJob(db, id, { progressPct: pct });
+          }
+        });
+        child.stderr.on('data', (chunk: Buffer) => {
+          stderr += chunk.toString('utf8');
+        });
+        child.on('error', (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+        child.on('close', (code) => {
+          clearTimeout(timer);
+          activeProcesses.delete(id);
+          const validFile = fs.existsSync(partPath) && fs.statSync(partPath).size >= 2048;
+          if (code === 0 && validFile) {
+            resolve();
+          } else {
+            reject(new Error(stderr.trim() || `Encoder exited with status ${code}`));
+          }
+        });
       });
-    });
+    } finally {
+      try {
+        if (fs.existsSync(rawPartPath)) fs.unlinkSync(rawPartPath);
+      } catch {
+        // ignore temp raw audio cleanup failure
+      }
+    }
   };
 
   let activePartPath: string | null = null;
@@ -549,22 +648,25 @@ async function executeDownloadJob(
   let lastAttemptUrl = resolved.upstreamUrl;
 
   try {
-    const attemptQueue: Array<{ url: string; mimeType?: string; userAgent?: string; isHls?: boolean }> = [
+    const attemptQueue: ResolvedFallbackSource[] = [
       {
         url: resolved.upstreamUrl,
-        mimeType: resolved.mimeType,
+        mimeType: resolved.mimeType || 'audio/mp4',
         userAgent: resolved.userAgent,
         isHls: resolved.isHls,
+        requiresOriginHeaders: resolved.requiresOriginHeaders,
       },
       ...(resolved.fallbackSources || []),
     ];
 
+    const failedUrls = new Set<string>();
     let succeeded = false;
     let lastError: unknown = null;
-    let didFreshRetry = false;
+    let refreshesUsed = 0;
 
     for (let idx = 0; idx < attemptQueue.length; idx++) {
       const candidate = attemptQueue[idx];
+      if (!candidate.url || failedUrls.has(candidate.url)) continue;
       lastAttemptUrl = candidate.url;
       const strategy = selectDownloadStrategy({
         runtime: ffmpegRuntime,
@@ -573,6 +675,7 @@ async function executeDownloadJob(
         bitrateKbps: encodeKbps,
       });
       if (strategy.mode === 'unavailable') {
+        failedUrls.add(candidate.url);
         lastError = new Error(`${strategy.code}: ${strategy.reason}`);
         continue;
       }
@@ -600,6 +703,7 @@ async function executeDownloadJob(
         succeeded = true;
         break;
       } catch (err) {
+        failedUrls.add(candidate.url);
         lastError = err;
         try {
           if (activePartPath && fs.existsSync(activePartPath)) fs.unlinkSync(activePartPath);
@@ -609,33 +713,52 @@ async function executeDownloadJob(
 
         const rawMsg = err instanceof Error ? err.message : String(err);
         const classified = classifyStreamOrDownloadError(rawMsg, { streamUrl: candidate.url });
+        if (classified.shouldInvalidateUrl) {
+          invalidateResolvedPlayableCache({
+            videoId: resolved.matchedVideoId || (row.video_id ? String(row.video_id) : undefined),
+            title,
+          });
+        }
 
-        // On 403/410/expired, do ONE controlled fresh re-resolution pivoting away from failing YouTube signed URLs
+        // Bounded multi-stage fresh re-resolution on 403/410/expired without endless retry loops
         if (
-          !didFreshRetry &&
-          classified.retryable &&
-          classified.shouldInvalidateUrl &&
-          idx === attemptQueue.length - 1
+          shouldAttemptBoundedRefresh({
+            refreshesUsed,
+            maxRefreshes: 2,
+            errorCode: classified.code,
+            retryable: classified.retryable,
+            shouldInvalidateUrl: classified.shouldInvalidateUrl,
+          })
         ) {
-          didFreshRetry = true;
+          refreshesUsed += 1;
           const isGoogleVideo = /googlevideo\.com/i.test(candidate.url);
           const refreshed = await resolveSpotdlPlayableStream(db, {
             title,
             artist,
             durationSec: durationHintSec > 0 ? durationHintSec : undefined,
-            videoId: isGoogleVideo ? undefined : row.video_id ? String(row.video_id) : undefined,
+            videoId: refreshesUsed >= 2 && isGoogleVideo ? undefined : row.video_id ? String(row.video_id) : undefined,
             encryptedMediaUrl: row.encrypted_media_url ? String(row.encrypted_media_url) : undefined,
             provider: isGoogleVideo ? undefined : row.provider ? String(row.provider) : undefined,
             targetBitrate: encodeKbps,
-            skipYouTube: isGoogleVideo,
+            purpose: 'download',
+            preferWebClients: isGoogleVideo && refreshesUsed === 1,
+            skipYouTube: isGoogleVideo && refreshesUsed >= 2 && Boolean(title),
+            skipCatalog: !isGoogleVideo && refreshesUsed >= 2,
+            bypassCache: true,
           });
-          if (refreshed.ok && refreshed.upstreamUrl && refreshed.upstreamUrl !== candidate.url) {
+          if (refreshed.ok && refreshed.upstreamUrl && !failedUrls.has(refreshed.upstreamUrl)) {
             attemptQueue.push({
               url: refreshed.upstreamUrl,
-              mimeType: refreshed.mimeType,
+              mimeType: refreshed.mimeType || 'audio/mp4',
               userAgent: refreshed.userAgent,
               isHls: refreshed.isHls,
+              requiresOriginHeaders: refreshed.requiresOriginHeaders,
             });
+            for (const fb of refreshed.fallbackSources || []) {
+              if (fb.url && !failedUrls.has(fb.url)) {
+                attemptQueue.push(fb);
+              }
+            }
           }
         }
       }

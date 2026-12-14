@@ -1,6 +1,6 @@
 # Architecture
 
-Overview of Styopify Desktop (`1.2.1`).
+Overview of Styopify Desktop (`1.0.0`).
 
 ## Overview
 
@@ -197,8 +197,7 @@ See [SECURITY.md](../SECURITY.md) and
 - `npm run build:desktop` → both of the above.
 - `electron-builder.yml` packages `dist/`, `dist-server/`, `electron/`,
   `build/icon.png`, `package.json`, `LICENSE` and `THIRD_PARTY_NOTICES.md`.
-- Linux targets: `deb`, `rpm`, `AppImage`, `tar.gz`.
-- Windows targets: NSIS installer and portable `zip`.
+- Linux x64 targets: `deb`, `rpm`, `AppImage`, `tar.gz`.
 
 `asar` is disabled because the server is loaded as an ES module from
 `dist-server/server.mjs` and the app expects ordinary files on disk. This is a

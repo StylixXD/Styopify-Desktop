@@ -41,6 +41,7 @@ export function buildFfmpegCandidatePaths(
   resourcesPath?: string
 ): string[] {
   const candidates: string[] = [];
+  const pathOps = platform === 'win32' ? path.win32 : path.posix;
   const exe = platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg';
 
   if (env.FFMPEG_PATH && env.FFMPEG_PATH.trim()) {
@@ -49,14 +50,16 @@ export function buildFfmpegCandidatePaths(
 
   if (resourcesPath) {
     candidates.push(
-      path.join(resourcesPath, 'bin', exe),
-      path.join(resourcesPath, 'ffmpeg', exe),
-      path.join(resourcesPath, exe)
+      pathOps.join(resourcesPath, 'bin', exe),
+      pathOps.join(resourcesPath, 'ffmpeg', exe),
+      pathOps.join(resourcesPath, exe)
     );
   }
 
   // Local workspace bundled binary if present
-  candidates.push(path.resolve(process.cwd(), 'bin', exe));
+  if (platform === process.platform) {
+    candidates.push(path.resolve(process.cwd(), 'bin', exe));
+  }
 
   if (platform === 'win32') {
     const localAppData = env.LOCALAPPDATA || '';
@@ -65,21 +68,21 @@ export function buildFfmpegCandidatePaths(
     const userProfile = env.USERPROFILE || '';
     if (localAppData) {
       candidates.push(
-        path.join(localAppData, 'Microsoft', 'WinGet', 'Links', 'ffmpeg.exe'),
-        path.join(localAppData, 'Programs', 'ffmpeg', 'bin', 'ffmpeg.exe')
+        pathOps.join(localAppData, 'Microsoft', 'WinGet', 'Links', 'ffmpeg.exe'),
+        pathOps.join(localAppData, 'Programs', 'ffmpeg', 'bin', 'ffmpeg.exe')
       );
     }
     if (userProfile) {
       candidates.push(
-        path.join(userProfile, 'scoop', 'shims', 'ffmpeg.exe'),
-        path.join(userProfile, 'scoop', 'apps', 'ffmpeg', 'current', 'bin', 'ffmpeg.exe')
+        pathOps.join(userProfile, 'scoop', 'shims', 'ffmpeg.exe'),
+        pathOps.join(userProfile, 'scoop', 'apps', 'ffmpeg', 'current', 'bin', 'ffmpeg.exe')
       );
     }
     candidates.push(
       'C:\\ffmpeg\\bin\\ffmpeg.exe',
       'C:\\ProgramData\\chocolatey\\bin\\ffmpeg.exe',
-      path.join(programFiles, 'ffmpeg', 'bin', 'ffmpeg.exe'),
-      path.join(programFilesX86, 'ffmpeg', 'bin', 'ffmpeg.exe')
+      pathOps.join(programFiles, 'ffmpeg', 'bin', 'ffmpeg.exe'),
+      pathOps.join(programFilesX86, 'ffmpeg', 'bin', 'ffmpeg.exe')
     );
   } else {
     candidates.push(

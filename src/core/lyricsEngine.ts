@@ -644,3 +644,84 @@ export function rankLyricsCandidates(
   ranked.sort((a, b) => b.totalScore - a.totalScore);
   return ranked;
 }
+
+export interface ActiveLyricState {
+  lineIndex: number;
+  activeWordIndex: number;
+  wordProgress: number; // 0..1 within active word
+  effectiveTimeSec: number;
+}
+
+/**
+ * O(log n) binary search for active lyric line and active word using explicit
+ * word `startSec` and `endSec` boundaries (falling back to the next word's `startSec`).
+ */
+export function findActiveLyricState(
+  doc: CanonicalLyricsDocument,
+  currentTimeSec: number,
+  offsetMs = 0
+): ActiveLyricState {
+  const effectiveTimeSec = Math.max(0, currentTimeSec + offsetMs / 1000);
+  const lines = doc.lines;
+  if (lines.length === 0 || doc.timing === 'plain') {
+    return { lineIndex: -1, activeWordIndex: -1, wordProgress: 0, effectiveTimeSec };
+  }
+
+  // Binary search over timed lines
+  let lo = 0;
+  let hi = lines.length - 1;
+  let lineIndex = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const t = lines[mid].timeSec;
+    if (t !== null && t <= effectiveTimeSec) {
+      lineIndex = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+
+  if (lineIndex < 0) {
+    return { lineIndex: -1, activeWordIndex: -1, wordProgress: 0, effectiveTimeSec };
+  }
+
+  const line = lines[lineIndex];
+  const words = line.words;
+  if (!words || words.length === 0) {
+    return { lineIndex, activeWordIndex: -1, wordProgress: 0, effectiveTimeSec };
+  }
+
+  // Binary search within words
+  let wLo = 0;
+  let wHi = words.length - 1;
+  let activeWordIndex = -1;
+  while (wLo <= wHi) {
+    const mid = (wLo + wHi) >>> 1;
+    if (words[mid].startSec <= effectiveTimeSec) {
+      activeWordIndex = mid;
+      wLo = mid + 1;
+    } else {
+      wHi = mid - 1;
+    }
+  }
+
+  let wordProgress = 0;
+  if (activeWordIndex >= 0) {
+    const w = words[activeWordIndex];
+    const nextLineTime =
+      lineIndex + 1 < lines.length && lines[lineIndex + 1].timeSec !== null
+        ? lines[lineIndex + 1].timeSec!
+        : w.startSec + 0.6;
+    const nextWordStart =
+      activeWordIndex + 1 < words.length ? words[activeWordIndex + 1].startSec : nextLineTime;
+    const endSec =
+      typeof w.endSec === 'number' && w.endSec > w.startSec
+        ? w.endSec
+        : Math.max(w.startSec + 0.12, nextWordStart);
+    wordProgress = Math.max(0, Math.min(1, (effectiveTimeSec - w.startSec) / (endSec - w.startSec)));
+  }
+
+  return { lineIndex, activeWordIndex, wordProgress, effectiveTimeSec };
+}
+

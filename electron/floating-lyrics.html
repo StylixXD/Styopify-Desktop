@@ -27,6 +27,15 @@
         align-items: center;
         gap: 11px;
         -webkit-app-region: drag;
+        transition: opacity 160ms ease;
+      }
+      .pill-root.locked {
+        -webkit-app-region: no-drag;
+        cursor: default;
+      }
+      .pill-root.hidden-paused {
+        opacity: 0 !important;
+        pointer-events: none !important;
       }
       .pill-root.dock-left {
         flex-direction: row;
@@ -106,14 +115,40 @@
         right: -10px;
         transform: translateY(-50%);
       }
+      .lyric-body {
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+      }
+      .lyric-body[dir='rtl'] {
+        text-align: right;
+      }
       .active-line {
-        font-size: 15px;
+        font-size: var(--lyric-font-size, 15px);
         font-weight: 800;
         line-height: 1.24;
         letter-spacing: -0.015em;
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
+      }
+      .lyric-word {
+        display: inline;
+        transition: color 120ms ease;
+      }
+      .roman-line {
+        font-size: 11px;
+        font-style: italic;
+        font-weight: 500;
+        margin-top: 2px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        display: none;
+      }
+      .roman-line.visible {
+        display: block;
       }
       .next-line {
         font-size: 11.5px;
@@ -201,23 +236,36 @@
         height: 24px;
         border-radius: 9999px;
         cursor: pointer;
-        font-size: 12px;
-        font-weight: 700;
         display: flex;
         align-items: center;
         justify-content: center;
+        -webkit-app-region: no-drag;
+        transition: background-color 140ms ease, transform 120ms ease;
+      }
+      .ctrl-btn svg {
+        width: 13px;
+        height: 13px;
+        display: block;
+        pointer-events: none;
       }
       .ctrl-btn:hover {
         background: rgba(0, 0, 0, 0.14);
+      }
+      .ctrl-btn:active {
+        transform: scale(0.92);
       }
       .play-btn {
         width: 26px;
         height: 26px;
         border-radius: 9999px;
       }
+      .play-btn svg {
+        width: 13px;
+        height: 13px;
+      }
       .progress-track {
         width: 100%;
-        height: 3px;
+        height: 4px;
         border-radius: 9999px;
         overflow: hidden;
         cursor: pointer;
@@ -243,13 +291,14 @@
           <path id="tail-path" d="M0 1 C4 4, 9 7.5, 12 9 C9 10.5, 4 14, 0 17 Z" fill="#f2c14e" />
         </svg>
 
-        <div>
+        <div id="lyric-body" class="lyric-body" dir="ltr">
           <div id="dots" class="dots">
             <span class="dot"></span>
             <span class="dot"></span>
             <span class="dot"></span>
           </div>
           <div id="line" class="active-line">Waiting for playback...</div>
+          <div id="roman" class="roman-line"></div>
           <div id="next" class="next-line">Play any track in Styopify</div>
         </div>
 
@@ -260,14 +309,29 @@
 
           <div class="controls">
             <div class="btn-group">
-              <button id="btn-prev" class="ctrl-btn" title="Previous" aria-label="Previous">⏮</button>
-              <button id="btn-play" class="ctrl-btn play-btn" title="Play / Pause" aria-label="Play or Pause">▶</button>
-              <button id="btn-next" class="ctrl-btn" title="Next" aria-label="Next">⏭</button>
+              <button id="btn-prev" class="ctrl-btn" title="Previous" aria-label="Previous">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="19 20 9 12 19 4 19 20"/><line x1="5" y1="19" x2="5" y2="5"/></svg>
+              </button>
+              <button id="btn-play" class="ctrl-btn play-btn" title="Play / Pause" aria-label="Play or Pause">
+                <svg id="play-icon" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+              </button>
+              <button id="btn-next" class="ctrl-btn" title="Next" aria-label="Next">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg>
+              </button>
             </div>
             <div class="btn-group">
-              <button id="btn-open" class="ctrl-btn" title="Open Styopify" aria-label="Open Styopify">↗</button>
-              <button id="btn-hide" class="ctrl-btn" title="Hide Bubble" aria-label="Hide Floating Lyrics">×</button>
-              <button id="btn-quit" class="ctrl-btn" title="Quit Styopify" aria-label="Quit Styopify">⏻</button>
+              <button id="btn-lock" class="ctrl-btn" title="Lock bubble position" aria-label="Lock or unlock position">
+                <svg id="lock-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>
+              </button>
+              <button id="btn-open" class="ctrl-btn" title="Open Styopify" aria-label="Open Styopify">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+              </button>
+              <button id="btn-hide" class="ctrl-btn" title="Hide Bubble" aria-label="Hide Floating Lyrics">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+              </button>
+              <button id="btn-quit" class="ctrl-btn" title="Quit Styopify" aria-label="Quit Styopify">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>
+              </button>
             </div>
           </div>
         </div>
@@ -318,59 +382,124 @@
         };
       }
 
+      function getExpandedDims(scale) {
+        if (scale === 'wide') return { width: 492, height: 146, fontSize: 16.5 };
+        if (scale === 'large') return { width: 440, height: 138, fontSize: 15.5 };
+        if (scale === 'normal') return { width: 396, height: 132, fontSize: 14.5 };
+        return { width: 356, height: 124, fontSize: 13.5 };
+      }
+
+      const RTL_REGEX = /[\u0590-\u08FF\uFB1D-\uFDFD\uFE70-\uFEFC]/;
+
+      function parseWordSegments(body, fallbackSec) {
+        const wordRegex = /<(\d+):(\d+(?:\.\d+)?)>([^<]*)/g;
+        const words = [];
+        let match;
+        let firstIdx = -1;
+        while ((match = wordRegex.exec(body)) !== null) {
+          if (firstIdx < 0) firstIdx = match.index;
+          const startSec = parseInt(match[1], 10) * 60 + parseFloat(match[2]);
+          const text = match[3];
+          if (text) words.push({ startSec, text });
+        }
+        if (firstIdx > 0 && body.slice(0, firstIdx).trim()) {
+          words.unshift({ startSec: fallbackSec, text: body.slice(0, firstIdx) });
+        }
+        return words;
+      }
+
       function parseLines(raw) {
-        if (!raw) return [];
-        const out = [];
+        if (!raw) return { synced: [], plainFirst: '' };
+        const synced = [];
+        let plainFirst = '';
         for (const row of raw.split(/\r?\n/)) {
           const m = row.match(/^\[(\d+):(\d+(?:\.\d+)?)\](.*)$/);
           if (m) {
             const sec = parseInt(m[1], 10) * 60 + parseFloat(m[2]);
-            const text = m[3].replace(/<\d+:\d+(?:\.\d+)?>/g, '').trim();
-            if (text) out.push({ sec, text });
+            const body = m[3];
+            const text = body.replace(/<\d+:\d+(?:\.\d+)?>/g, '').trim();
+            if (text) {
+              const words = parseWordSegments(body, sec);
+              synced.push({ sec, text, words: words.length > 0 ? words : null });
+            }
+          } else if (!plainFirst) {
+            const cleaned = row.replace(/^\[[^\]]+\]/g, '').trim();
+            if (cleaned) plainFirst = cleaned;
           }
         }
-        return out.sort((a, b) => a.sec - b.sec);
+        synced.sort((a, b) => a.sec - b.sec);
+        return { synced, plainFirst };
       }
 
       let collapsed = false;
       let latestDuration = 0;
       let leaveTimer = null;
+      let clockAnchor = { sec: 0, perfMs: performance.now(), rate: 1, isPlaying: false };
+      let syncRafId = null;
+
+      function getLivePlaybackSec() {
+        if (!clockAnchor.isPlaying) return Math.max(0, clockAnchor.sec || 0);
+        const elapsedSec = Math.min(1.5, Math.max(0, (performance.now() - clockAnchor.perfMs) / 1000));
+        const live = (clockAnchor.sec || 0) + elapsedSec * (clockAnchor.rate || 1);
+        return latestDuration > 0 ? Math.min(latestDuration, Math.max(0, live)) : Math.max(0, live);
+      }
 
       // Caching to avoid re-parsing lyrics and recomputing contrast on every playback tick
       let cachedAccent = '';
+      let cachedLook = computePillLook('#f2c14e');
       let cachedLyricsKey = '';
       let cachedLines = [];
+      let cachedPlainFirst = '';
+      let appliedScale = '';
+      let appliedPlaying = null;
+      let appliedLocked = null;
       let state = {
         trackId: '',
         title: '',
         artist: '',
         artworkUrl: '',
         lyricsRaw: '',
+        romanizedLines: null,
         accentColor: '#f2c14e',
         opacity: 0.96,
         radius: 22,
+        scale: 'compact',
         shape: 'circle',
         offsetMs: 0,
         dockSide: 'right',
+        rtlAuto: true,
+        showRomanization: false,
+        hideWhenPaused: false,
+        locked: false,
+        clickThrough: false,
         currentTime: 0,
+        playbackRate: 1,
         duration: 0,
         isPlaying: false,
       };
-      let lastRenderedPrimary = '';
+      let lastRenderedLineKey = '';
+      let lastRenderedRoman = '';
       let lastRenderedSecondary = '';
       let lastRenderedDots = false;
+      let lastRenderedRtl = null;
+      let renderedWordSpans = [];
 
       const rootEl = document.getElementById('root');
+      const lyricBodyEl = document.getElementById('lyric-body');
       const avatarBtn = document.getElementById('avatar-btn');
       const bubbleEl = document.getElementById('bubble');
       const tailPath = document.getElementById('tail-path');
       const artEl = document.getElementById('art');
       const artFallback = document.getElementById('art-fallback');
       const lineEl = document.getElementById('line');
+      const romanEl = document.getElementById('roman');
       const nextEl = document.getElementById('next');
       const dotsEl = document.getElementById('dots');
       const hoverTrayEl = document.getElementById('hover-tray');
       const playBtn = document.getElementById('btn-play');
+      const playIcon = document.getElementById('play-icon');
+      const lockBtn = document.getElementById('btn-lock');
+      const lockIcon = document.getElementById('lock-icon');
       const progressTrack = document.getElementById('progress-track');
       const progressFill = document.getElementById('progress-fill');
 
@@ -399,9 +528,16 @@
       avatarBtn.addEventListener('click', () => {
         collapsed = !collapsed;
         rootEl.classList.toggle('collapsed', collapsed);
+        const dims = getExpandedDims(state.scale);
+        renderLyricsFrame();
+        ensureClockLoop();
         window.styopifyDesktop?.resizeFloatingLyricsWindow?.(
-          collapsed ? { width: 76, height: 76 } : { width: 430, height: 132 }
+          collapsed ? { width: 76, height: 76 } : { width: dims.width, height: dims.height }
         );
+      });
+
+      lockBtn.addEventListener('click', () => {
+        window.styopifyDesktop?.sendFloatingLyricsControl?.({ type: 'toggle-lock' });
       });
 
       window.addEventListener('contextmenu', (e) => {
@@ -447,21 +583,49 @@
         const accent = state.accentColor || '#f2c14e';
         if (accent !== cachedAccent) {
           cachedAccent = accent;
-          const look = computePillLook(accent);
-          bubbleEl.style.background = look.bg;
-          bubbleEl.style.color = look.ink;
-          tailPath.setAttribute('fill', look.bg);
-          avatarBtn.style.borderColor = look.bg;
-          playBtn.style.background = look.ink;
-          playBtn.style.color = look.bg;
-          progressTrack.style.background = look.track;
-          progressFill.style.background = look.ink;
-          nextEl.style.color = look.waiting;
-          dotsEl.querySelectorAll('.dot').forEach((d) => (d.style.background = look.ink));
+          cachedLook = computePillLook(accent);
+          bubbleEl.style.background = cachedLook.bg;
+          bubbleEl.style.color = cachedLook.ink;
+          tailPath.setAttribute('fill', cachedLook.bg);
+          avatarBtn.style.borderColor = cachedLook.bg;
+          playBtn.style.background = cachedLook.ink;
+          playBtn.style.color = cachedLook.bg;
+          progressTrack.style.background = cachedLook.track;
+          progressFill.style.background = cachedLook.ink;
+          romanEl.style.color = cachedLook.soft;
+          nextEl.style.color = cachedLook.waiting;
+          dotsEl.querySelectorAll('.dot').forEach((d) => (d.style.background = cachedLook.ink));
+          lastRenderedLineKey = '';
+          renderedWordSpans = [];
+        }
+
+        const scaleKey = state.scale || 'compact';
+        const dims = getExpandedDims(scaleKey);
+        rootEl.style.setProperty('--lyric-font-size', `${dims.fontSize}px`);
+        if (scaleKey !== appliedScale) {
+          appliedScale = scaleKey;
+          if (!collapsed) {
+            window.styopifyDesktop?.resizeFloatingLyricsWindow?.({
+              width: dims.width,
+              height: dims.height,
+            });
+          }
         }
 
         avatarBtn.classList.toggle('rounded', state.shape === 'rounded');
-        if (typeof state.opacity === 'number') {
+        const hiddenPaused = Boolean(state.hideWhenPaused) && !Boolean(state.isPlaying) && !collapsed;
+        rootEl.classList.toggle('hidden-paused', hiddenPaused);
+        rootEl.classList.toggle('locked', Boolean(state.locked));
+
+        if (appliedLocked !== Boolean(state.locked)) {
+          appliedLocked = Boolean(state.locked);
+          lockBtn.title = appliedLocked ? 'Unlock bubble position' : 'Lock bubble position';
+          lockIcon.innerHTML = appliedLocked
+            ? '<rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>'
+            : '<rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/>';
+        }
+
+        if (!hiddenPaused && typeof state.opacity === 'number') {
           rootEl.style.opacity = String(Math.max(0.55, Math.min(1, state.opacity)));
         }
         if (typeof state.radius === 'number') {
@@ -473,6 +637,202 @@
         }
       }
 
+      function findLineIdxBinary(lines, tSec) {
+        let lo = 0;
+        let hi = lines.length - 1;
+        let idx = -1;
+        while (lo <= hi) {
+          const mid = (lo + hi) >>> 1;
+          if (lines[mid].sec <= tSec) {
+            idx = mid;
+            lo = mid + 1;
+          } else {
+            hi = mid - 1;
+          }
+        }
+        return idx;
+      }
+
+      function findWordIdxBinary(words, tSec) {
+        let lo = 0;
+        let hi = words.length - 1;
+        let idx = -1;
+        while (lo <= hi) {
+          const mid = (lo + hi) >>> 1;
+          if (words[mid].startSec <= tSec) {
+            idx = mid;
+            lo = mid + 1;
+          } else {
+            hi = mid - 1;
+          }
+        }
+        return idx;
+      }
+
+      function renderLyricsFrame() {
+        const liveSec = getLivePlaybackSec();
+        if (latestDuration > 0) {
+          const pct = Math.max(0, Math.min(100, (liveSec / latestDuration) * 100));
+          progressFill.style.width = `${pct.toFixed(2)}%`;
+        } else {
+          progressFill.style.width = '0%';
+        }
+
+        let showDots = false;
+        let activeIdx = -1;
+        let activeWordIdx = -1;
+        let completedWords = 0;
+        let lineActiveNow = true;
+        let primaryText = '';
+        let activeWords = null;
+        let lineEndSec = undefined;
+        let romanText = '';
+        let secondaryText = '';
+
+        if (cachedLines.length === 0) {
+          primaryText = cachedPlainFirst || state.title || 'Waiting for playback...';
+          secondaryText = cachedPlainFirst
+            ? `${state.title || ''} · ${state.artist || ''}`
+            : state.artist
+              ? `No synced lyrics · ${state.artist}`
+              : 'Play any track in Styopify';
+        } else {
+          const t = liveSec + (state.offsetMs || 0) / 1000;
+          if (t < Math.max(0, cachedLines[0].sec - 0.15)) {
+            showDots = true;
+            secondaryText = cachedLines[0].text;
+          } else {
+            activeIdx = findLineIdxBinary(cachedLines, t);
+            const active = activeIdx >= 0 ? cachedLines[activeIdx] : cachedLines[0];
+            const next = activeIdx >= 0 && activeIdx + 1 < cachedLines.length ? cachedLines[activeIdx + 1] : null;
+            primaryText = active.text;
+            activeWords = active.words;
+            lineEndSec = active.endSec !== undefined && active.endSec !== null ? active.endSec : (next ? next.sec : undefined);
+            if (active.endSec !== undefined && active.endSec !== null && t > active.endSec + 0.14 && (!next || t < next.sec)) {
+              lineActiveNow = false;
+            }
+            if (activeWords && activeWords.length > 0) {
+              const foundWord = findWordIdxBinary(activeWords, t);
+              if (foundWord >= 0) {
+                const wObj = activeWords[foundWord];
+                if (wObj.endSec !== undefined && wObj.endSec !== null && t > wObj.endSec + 0.08) {
+                  activeWordIdx = -1;
+                  completedWords = foundWord + 1;
+                } else {
+                  activeWordIdx = foundWord;
+                  completedWords = foundWord;
+                }
+              }
+            }
+            if (state.showRomanization && Array.isArray(state.romanizedLines)) {
+              const candidateIdx = activeIdx >= 0 ? activeIdx : 0;
+              const romanCandidate = state.romanizedLines[candidateIdx];
+              if (typeof romanCandidate === 'string' && romanCandidate && romanCandidate !== primaryText) {
+                romanText = romanCandidate;
+              }
+            }
+            secondaryText = next ? next.text : `${state.title || ''} · ${state.artist || ''}`;
+          }
+        }
+
+        const isRtl = Boolean(state.rtlAuto) && RTL_REGEX.test(primaryText || secondaryText);
+        if (isRtl !== lastRenderedRtl) {
+          lastRenderedRtl = isRtl;
+          lyricBodyEl.setAttribute('dir', isRtl ? 'rtl' : 'ltr');
+        }
+
+        if (showDots !== lastRenderedDots) {
+          lastRenderedDots = showDots;
+          dotsEl.classList.toggle('visible', showDots);
+          lineEl.style.display = showDots ? 'none' : 'block';
+        }
+
+        const lineKey = `${activeIdx}|${primaryText}`;
+        if (!showDots && lineKey !== lastRenderedLineKey) {
+          lastRenderedLineKey = lineKey;
+          renderedWordSpans = [];
+          if (activeWords && activeWords.length > 0) {
+            lineEl.textContent = '';
+            const frag = document.createDocumentFragment();
+            for (let w = 0; w < activeWords.length; w++) {
+              const span = document.createElement('span');
+              span.className = 'lyric-word';
+              span.textContent = activeWords[w].text;
+              renderedWordSpans.push(span);
+              frag.appendChild(span);
+            }
+            lineEl.appendChild(frag);
+          } else {
+            lineEl.textContent = primaryText;
+          }
+        }
+
+        if (!showDots && activeWords && activeWords.length > 0 && renderedWordSpans.length === activeWords.length) {
+          const t = liveSec + (state.offsetMs || 0) / 1000;
+          for (let w = 0; w < activeWords.length; w++) {
+            const span = renderedWordSpans[w];
+            const isPast = !lineActiveNow || w < completedWords || (activeWordIdx >= 0 && w < activeWordIdx);
+            const isCur = lineActiveNow && w === activeWordIdx;
+            if (isPast) {
+              span.style.backgroundImage = 'none';
+              span.style.webkitBackgroundClip = '';
+              span.style.backgroundClip = '';
+              span.style.color = cachedLook.ink;
+            } else if (isCur) {
+              const wStart = activeWords[w].startSec;
+              const wEnd = activeWords[w].endSec;
+              const nextStart = activeWords[w + 1]?.startSec;
+              const end =
+                wEnd && wEnd > wStart + 0.04
+                  ? wEnd
+                  : nextStart && nextStart > wStart + 0.04
+                    ? nextStart
+                    : lineEndSec && lineEndSec > wStart + 0.04
+                      ? lineEndSec
+                      : wStart + 0.42;
+              const pct = Math.max(0, Math.min(100, Math.round(((t - wStart) / Math.max(0.06, end - wStart)) * 100)));
+              span.style.backgroundImage = `linear-gradient(90deg, ${cachedLook.ink} ${pct}%, ${cachedLook.waiting} ${pct}%)`;
+              span.style.webkitBackgroundClip = 'text';
+              span.style.backgroundClip = 'text';
+              span.style.color = 'transparent';
+            } else {
+              span.style.backgroundImage = 'none';
+              span.style.webkitBackgroundClip = '';
+              span.style.backgroundClip = '';
+              span.style.color = cachedLook.waiting;
+            }
+          }
+        }
+
+        if (romanText !== lastRenderedRoman) {
+          lastRenderedRoman = romanText;
+          romanEl.textContent = romanText;
+          romanEl.classList.toggle('visible', Boolean(romanText));
+        }
+
+        if (secondaryText !== lastRenderedSecondary) {
+          lastRenderedSecondary = secondaryText;
+          nextEl.textContent = secondaryText;
+        }
+      }
+
+      function ensureClockLoop() {
+        if (clockAnchor.isPlaying && !collapsed && syncRafId === null) {
+          const step = () => {
+            if (!clockAnchor.isPlaying || collapsed) {
+              syncRafId = null;
+              return;
+            }
+            renderLyricsFrame();
+            syncRafId = requestAnimationFrame(step);
+          };
+          syncRafId = requestAnimationFrame(step);
+        } else if ((!clockAnchor.isPlaying || collapsed) && syncRafId !== null) {
+          cancelAnimationFrame(syncRafId);
+          syncRafId = null;
+        }
+      }
+
       window.styopifyDesktop?.onFloatingLyricsUpdate?.((patch) => {
         if (!patch || typeof patch !== 'object') return;
         state = { ...state, ...patch };
@@ -480,7 +840,12 @@
         applyStyleIfNeeded();
 
         rootEl.classList.toggle('paused', !state.isPlaying);
-        playBtn.textContent = state.isPlaying ? '⏸' : '▶';
+        if (appliedPlaying !== Boolean(state.isPlaying)) {
+          appliedPlaying = Boolean(state.isPlaying);
+          playIcon.innerHTML = appliedPlaying
+            ? '<rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/>'
+            : '<polygon points="6 4 20 12 6 20 6 4"/>';
+        }
 
         if (state.artworkUrl) {
           if (artEl.getAttribute('src') !== state.artworkUrl) {
@@ -494,59 +859,43 @@
         }
 
         latestDuration = Number(state.duration || 0);
-        if (latestDuration > 0) {
-          const pct = Math.max(0, Math.min(100, ((state.currentTime || 0) / latestDuration) * 100));
-          progressFill.style.width = `${pct.toFixed(2)}%`;
-        } else {
-          progressFill.style.width = '0%';
-        }
 
-        const nextLyricsKey = `${state.trackId || ''}|${state.lyricsRaw || ''}`;
+        const hasCanonical = Array.isArray(state.canonicalLines) && state.canonicalLines.length > 0;
+        const nextLyricsKey = `${state.trackId || ''}|${hasCanonical ? `c:${state.canonicalLines.length}:` : ''}${state.lyricsRaw || ''}`;
         if (nextLyricsKey !== cachedLyricsKey) {
           cachedLyricsKey = nextLyricsKey;
-          cachedLines = parseLines(state.lyricsRaw || '');
-        }
-
-        let showDots = false;
-        let primaryText = '';
-        let secondaryText = '';
-
-        if (cachedLines.length === 0) {
-          primaryText = state.title || 'Waiting for playback...';
-          secondaryText = state.artist
-            ? `No synced lyrics · ${state.artist}`
-            : 'Play any track in Styopify';
-        } else {
-          const t = (state.currentTime || 0) + (state.offsetMs || 0) / 1000;
-          if (t < Math.max(0, cachedLines[0].sec - 0.15)) {
-            showDots = true;
-            secondaryText = cachedLines[0].text;
+          if (hasCanonical) {
+            cachedLines = state.canonicalLines;
+            cachedPlainFirst = '';
           } else {
-            let idx = -1;
-            for (let i = 0; i < cachedLines.length; i++) {
-              if (cachedLines[i].sec <= t) idx = i;
-              else break;
-            }
-            const active = idx >= 0 ? cachedLines[idx] : cachedLines[0];
-            const next = idx >= 0 && idx + 1 < cachedLines.length ? cachedLines[idx + 1] : null;
-            primaryText = active.text;
-            secondaryText = next ? next.text : `${state.title || ''} · ${state.artist || ''}`;
+            const parsed = parseLines(state.lyricsRaw || '');
+            cachedLines = parsed.synced;
+            cachedPlainFirst = parsed.plainFirst;
           }
+          lastRenderedLineKey = '';
+          renderedWordSpans = [];
         }
 
-        if (showDots !== lastRenderedDots) {
-          lastRenderedDots = showDots;
-          dotsEl.classList.toggle('visible', showDots);
-          lineEl.style.display = showDots ? 'none' : 'block';
+        const hasTimingPatch =
+          patch.currentTime !== undefined ||
+          patch.isPlaying !== undefined ||
+          patch.trackId !== undefined ||
+          patch.playbackRate !== undefined;
+        if (hasTimingPatch) {
+          const latencyComp =
+            patch.sentAtMs && state.isPlaying
+              ? Math.max(0, Math.min(0.18, (Date.now() - Number(patch.sentAtMs)) / 1000))
+              : 0;
+          clockAnchor = {
+            sec: Number(state.currentTime || 0) + latencyComp * (Number(state.playbackRate) || 1),
+            perfMs: performance.now(),
+            rate: Number(state.playbackRate) || 1,
+            isPlaying: Boolean(state.isPlaying),
+          };
         }
-        if (!showDots && primaryText !== lastRenderedPrimary) {
-          lastRenderedPrimary = primaryText;
-          lineEl.textContent = primaryText;
-        }
-        if (secondaryText !== lastRenderedSecondary) {
-          lastRenderedSecondary = secondaryText;
-          nextEl.textContent = secondaryText;
-        }
+
+        renderLyricsFrame();
+        ensureClockLoop();
       });
     </script>
   </body>

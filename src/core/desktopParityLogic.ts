@@ -55,30 +55,31 @@ export function computeTransitionPlan(
   mode: TransitionMode,
   crossfadeSec: number,
   durationSec: number,
-  currentTimeSec: number
+  currentTimeSec: number,
+  isSeeking = false
 ): { shouldTrigger: boolean; effectiveFadeSec: number; remainingSec: number } {
-  if (!Number.isFinite(durationSec) || durationSec <= 6) {
-    return { shouldTrigger: false, effectiveFadeSec: 0, remainingSec: Math.max(0, durationSec - currentTimeSec) };
-  }
-  const remainingSec = Math.max(0, durationSec - currentTimeSec);
-  if (mode === 'off') {
+  const safeDur = Number.isFinite(durationSec) ? durationSec : 0;
+  const remainingSec = Math.max(0, safeDur - Math.max(0, currentTimeSec));
+  // Match planAutoMixTransition (< 60s tracks use natural end / gapless instead of premature overlap trigger)
+  if (isSeeking || !Number.isFinite(durationSec) || durationSec < 60) {
     return { shouldTrigger: false, effectiveFadeSec: 0, remainingSec };
   }
-  if (mode === 'gapless') {
-    return {
-      shouldTrigger: remainingSec <= 0.18 && currentTimeSec > 2,
-      effectiveFadeSec: 0.12,
-      remainingSec,
-    };
+  // 'off' and 'gapless' MUST let the active track reach natural playback completion ('ended')
+  // without pausing or trimming the ending syllables/beats of a song.
+  if (mode === 'off' || mode === 'gapless') {
+    return { shouldTrigger: false, effectiveFadeSec: 0, remainingSec };
   }
   // Auto Crossfade, Manual Crossfade, CrossMix (and legacy crossfade / automix aliases)
   const isCrossMix = mode === 'crossmix' || mode === 'automix';
   const isAutoCrossfade = mode === 'auto-crossfade';
+  if (!isCrossMix && !isAutoCrossfade && crossfadeSec <= 0) {
+    return { shouldTrigger: false, effectiveFadeSec: 0, remainingSec };
+  }
   const requested = isCrossMix
     ? Math.max(3.5, Math.min(9, crossfadeSec || 5.5))
     : isAutoCrossfade
       ? Math.max(2, Math.min(6, crossfadeSec || 3.5))
-      : Math.max(0.5, Math.min(12, crossfadeSec || 3));
+      : Math.max(0.5, Math.min(12, crossfadeSec));
   const maxAllowed = Math.min(requested, Math.max(1.2, durationSec * 0.14));
   return {
     shouldTrigger: remainingSec <= maxAllowed && currentTimeSec > Math.max(3, maxAllowed + 1),

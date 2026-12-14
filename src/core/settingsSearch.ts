@@ -51,20 +51,30 @@ export const SEARCHABLE_SETTINGS: SearchableSettingEntry[] = [
   },
   {
     id: 'player-style',
-    label: 'Player Layout Styles (9 Distinct Player Decks)',
+    label: 'Player Layout Styles (10 Distinct Player Decks)',
     section: 'Now Playing',
     description:
-      'Switch between Flagship, Classic, Turntable, iPod, Poster, Timeline, Lyrics, Bedside, and Video.',
+      'Switch between Flagship, Classic, Turntable, iPod, Poster, Timeline, Lyrics, Bedside, Video, and Wave.',
     page: 'settings',
     tab: 'nowplaying',
-    keywords: ['player', 'style', 'layout', 'ipod', 'bedside', 'flagship', 'turntable', 'poster', 'timeline', 'video'],
+    keywords: ['player', 'style', 'layout', 'ipod', 'bedside', 'flagship', 'turntable', 'poster', 'timeline', 'video', 'wave'],
+  },
+  {
+    id: 'player-bar-settings',
+    label: 'Player Bar (Progress Style & Module Toggles)',
+    section: 'Player Bar',
+    description:
+      'Choose the player progress bar style (Line, Wave), show/hide modules (artwork, like, shuffle, repeat, queue, studio, visualizer, volume, time, quality), density, centered transport, and dim-when-idle.',
+    page: 'settings',
+    tab: 'playerbar',
+    keywords: ['player bar', 'module toggle', 'density', 'centered', 'autohide', 'progress style', 'line', 'wave'],
   },
   {
     id: 'lyrics-providers',
     label: 'Lyrics Providers, Priority, Translation & Cache',
     section: 'Lyrics',
     description:
-      'Enable/reorder YouLyPlus, Better Lyrics, Unison, LrcRed, LRCLIB, SimpMusic, NetEase, QQ, KuGou, Deezer, and clear cache.',
+      'Enable/reorder YouLyPlus, Better Lyrics, Unison, LrcRed, LRCLIB, SimpMusic, NetEase, QQ, KuGou, Deezer, LastWave, and clear cache.',
     page: 'settings',
     tab: 'lyrics',
     keywords: ['lyrics', 'lrc', 'ttml', 'lrclib', 'youlyplus', 'unison', 'better lyrics', 'translation', 'romanization', 'cache', 'rtl'],

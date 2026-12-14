@@ -26,7 +26,7 @@ async function getSoundCloudClientId(): Promise<string | null> {
   if (!homeCheck.ok) return null;
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 6000);
+  const timer = setTimeout(() => controller.abort(), 3500);
   try {
     const res = await fetch(homeUrl, {
       signal: controller.signal,
@@ -35,27 +35,30 @@ async function getSoundCloudClientId(): Promise<string | null> {
     clearTimeout(timer);
     if (!res.ok) return null;
     const html = await res.text();
-    const scriptUrls = [...html.matchAll(/src="(https:\/\/a-v2\.sndcdn\.com\/assets\/[^"]+\.js)"/g)].map(
-      (m) => m[1]
-    );
-    for (const sUrl of scriptUrls.slice(-5).reverse()) {
-      const sCheck = validateSafeExternalUrl(sUrl, UPSTREAM_PROVIDER_HOSTS);
-      if (!sCheck.ok) continue;
-      try {
+    const scriptUrls = [...html.matchAll(/src="(https:\/\/a-v2\.sndcdn\.com\/assets\/[^"]+\.js)"/g)]
+      .map((m) => m[1])
+      .filter((sUrl) => validateSafeExternalUrl(sUrl, UPSTREAM_PROVIDER_HOSTS).ok)
+      .slice(-3)
+      .reverse();
+    if (scriptUrls.length === 0) return null;
+
+    const match = await Promise.any(
+      scriptUrls.map(async (sUrl) => {
         const jsRes = await fetch(sUrl, {
-          signal: AbortSignal.timeout(5000),
+          signal: AbortSignal.timeout(2600),
           headers: { 'User-Agent': USER_AGENT },
         });
-        if (!jsRes.ok) continue;
+        if (!jsRes.ok) throw new Error(`HTTP ${jsRes.status}`);
         const js = await jsRes.text();
-        const match = js.match(/client_id\s*:\s*"([a-zA-Z0-9]{20,40})"/);
-        if (match?.[1]) {
-          cachedClientId = { id: match[1], fetchedAt: now };
-          return match[1];
-        }
-      } catch {
-        // try next bundle
-      }
+        const found = js.match(/client_id\s*:\s*"([a-zA-Z0-9]{20,40})"/);
+        if (!found?.[1]) throw new Error('No client_id in bundle');
+        return found[1];
+      })
+    ).catch(() => null);
+
+    if (match) {
+      cachedClientId = { id: match, fetchedAt: now };
+      return match;
     }
     return null;
   } catch {

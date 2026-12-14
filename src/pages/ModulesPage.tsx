@@ -68,7 +68,7 @@ export function ModulesPage({
         <div>
           <h1 className="font-display text-2xl font-semibold">Modules</h1>
           <p className="text-xs text-[var(--styopify-text-muted)] mt-1">
-            Module manifests are stored and permission-audited. Modules do not execute third-party code in this release.
+            Personalize your listening experience. Imported manifests are saved for review; third-party code does not run.
           </p>
         </div>
         <button
@@ -91,34 +91,10 @@ export function ModulesPage({
         </div>
       )}
 
-      {/* Sandbox Security Architecture Banner */}
-      <section className="styopify-card p-5 space-y-3">
-        <div className="flex items-center gap-2 text-sm font-semibold">
-          <ShieldCheck size={16} style={{ color: accentColor }} />
-          Enforced Module Sandbox Policy
-        </div>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
-          <div className="space-y-1.5">
-            <div className="font-medium text-[var(--styopify-text)]">Permitted Sandboxed Capabilities</div>
-            <div className="text-[var(--styopify-text-muted)] font-mono-tabular leading-relaxed">
-              {ALLOWED_MODULE_PERMISSIONS.join(' · ')}
-            </div>
-          </div>
-          <div className="space-y-1.5">
-            <div className="font-medium text-[var(--styopify-text)] flex items-center gap-1.5">
-              <Lock size={12} /> Permanently Blocked Capabilities
-            </div>
-            <div className="text-[var(--styopify-text-muted)] font-mono-tabular leading-relaxed">
-              {PERMANENTLY_BLOCKED_CAPABILITIES.join(' · ')}
-            </div>
-          </div>
-        </div>
-      </section>
-
       {showInstaller && (
         <form onSubmit={handleInstall} className="styopify-card p-5 space-y-3">
           <div className="flex items-center justify-between">
-            <h2 className="text-sm font-semibold">Install Local Module Manifest (JSON)</h2>
+            <h2 className="text-sm font-semibold">Install Extension Manifest (JSON)</h2>
             <button
               type="button"
               onClick={() =>
@@ -164,7 +140,7 @@ export function ModulesPage({
               className="px-4 py-1.5 text-xs font-medium"
               style={{ borderRadius: 'var(--styopify-radius-sm)', backgroundColor: accentColor, color: 'var(--styopify-accent-ink)' }}
             >
-              Audit & Install
+              Audit &amp; Install
             </button>
           </div>
         </form>
@@ -178,8 +154,8 @@ export function ModulesPage({
               <div className="flex items-start justify-between gap-3">
                 <div>
                   <h3 className="text-sm font-semibold">{mod.name}</h3>
-                  <div className="text-xs text-[var(--styopify-text-muted)] font-mono-tabular">
-                    v{mod.version} · {mod.author} · {mod.kind}
+                  <div className="text-xs text-[var(--styopify-text-muted)]">
+                    v{mod.version} · {mod.author}
                   </div>
                 </div>
                 <div className="flex items-center gap-2 text-xs shrink-0">
@@ -196,9 +172,10 @@ export function ModulesPage({
             </div>
 
             <div className="pt-3 border-t border-[var(--styopify-border)] flex items-center justify-between gap-2 text-[11px] text-[var(--styopify-text-muted)]">
-              <span className="font-mono-tabular truncate">
-                Permissions: {mod.grantedPermissions.join(', ') || 'None'}
-              </span>
+              <details className="min-w-0">
+                <summary>Permissions</summary>
+                <p className="mt-2 break-words">{mod.grantedPermissions.join(', ') || 'None'}</p>
+              </details>
               {!mod.id.startsWith('mod-ambient') && !mod.id.startsWith('mod-glow') && (
                 <button
                   type="button"
@@ -213,6 +190,33 @@ export function ModulesPage({
           </div>
         ))}
       </div>
+
+      {/* Collapsible Sandbox Policy Reference */}
+      <details className="advanced-details">
+        <summary>Extension permissions &amp; privacy</summary>
+        <div className="advanced-details__body space-y-3">
+          <div className="flex items-center gap-2 text-sm font-semibold">
+            <ShieldCheck size={16} style={{ color: accentColor }} />
+            Permission details
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+            <div className="space-y-1.5">
+              <div className="font-medium text-[var(--styopify-text)]">Permitted Sandboxed Capabilities</div>
+              <div className="text-[var(--styopify-text-muted)] font-mono-tabular leading-relaxed">
+                {ALLOWED_MODULE_PERMISSIONS.join(' · ')}
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              <div className="font-medium text-[var(--styopify-text)] flex items-center gap-1.5">
+                <Lock size={12} /> Permanently Blocked Capabilities
+              </div>
+              <div className="text-[var(--styopify-text-muted)] font-mono-tabular leading-relaxed">
+                {PERMANENTLY_BLOCKED_CAPABILITIES.join(' · ')}
+              </div>
+            </div>
+          </div>
+        </div>
+      </details>
     </div>
   );
 }

@@ -6,7 +6,6 @@
 - npm
 - Optional: FFmpeg (download transcoding; required for `npm run icons`)
 - Linux desktop libraries for Electron testing
-- Windows 10+ for Windows packaging and runtime testing
 
 The repository includes `package-lock.json`; use `npm ci` for reproducible
 installs.

@@ -12,6 +12,7 @@ import { api } from '../api/client';
 import {
   DEFAULT_DISCORD_CONFIG,
   type DiscordPresenceConfig,
+  type DiscordPresencePreset,
   type OAuthProviderStatus,
   type ScrobbleQueueStats,
   type SpotdlRuntimeStatus,
@@ -24,6 +25,7 @@ interface IntegrationsPageProps {
   streamBitrateKbps: StreamBitrateOption;
   discordPresenceEnabled: boolean;
   discordConfig?: DiscordPresenceConfig;
+  discordCustomPresets?: DiscordPresencePreset[];
   currentTrack: Track | null;
   isPlaying: boolean;
   currentTime: number;
@@ -32,6 +34,7 @@ interface IntegrationsPageProps {
   onChangeStreamBitrate: (next: StreamBitrateOption) => Promise<void>;
   onToggleDiscordPresence: (enabled: boolean) => Promise<void>;
   onUpdateDiscordConfig: (next: DiscordPresenceConfig) => Promise<void>;
+  onSaveDiscordCustomPresets?: (next: DiscordPresencePreset[]) => Promise<void>;
   onOpenPlaylists: () => void;
   onOpenBackup: () => void;
 }
@@ -40,6 +43,7 @@ export function IntegrationsPage({
   streamBitrateKbps,
   discordPresenceEnabled,
   discordConfig = DEFAULT_DISCORD_CONFIG,
+  discordCustomPresets = [],
   currentTrack,
   isPlaying,
   currentTime,
@@ -48,6 +52,7 @@ export function IntegrationsPage({
   onChangeStreamBitrate,
   onToggleDiscordPresence,
   onUpdateDiscordConfig,
+  onSaveDiscordCustomPresets,
   onOpenPlaylists,
   onOpenBackup,
 }: IntegrationsPageProps) {
@@ -119,13 +124,14 @@ export function IntegrationsPage({
     if (!cookieTextInput.trim()) return;
     setCookieBusy(true);
     setNotice(null);
+    setScrapeTestResult(null);
     try {
       const res = await api.saveYouTubeCookies(cookieTextInput);
       setSpotdlStatus((prev) => (prev ? { ...prev, youtubeCookies: res.status } : prev));
       setCookieTextInput('');
       setNotice({
         kind: 'ok',
-        text: `Saved ${res.status.cookieCount} cookies encrypted locally.`,
+        text: `Saved ${res.status.cookieCount} cookies encrypted locally. Run Test Connection to verify session.`,
       });
     } catch (err) {
       setNotice({
@@ -224,7 +230,7 @@ export function IntegrationsPage({
           <button
             type="button"
             onClick={onOpenPlaylists}
-            className="px-3 py-1.5 text-xs bg-[var(--styopify-surface)] border border-[var(--styopify-border)] hover:bg-[var(--styopify-surface-elevated)]"
+            className="px-3 py-1.5 text-xs hover:bg-[var(--styopify-surface-elevated)]"
             style={{ borderRadius: 'var(--styopify-radius-sm)' }}
           >
             Playlist Importer
@@ -232,7 +238,7 @@ export function IntegrationsPage({
           <button
             type="button"
             onClick={onOpenBackup}
-            className="px-3 py-1.5 text-xs bg-[var(--styopify-surface)] border border-[var(--styopify-border)] hover:bg-[var(--styopify-surface-elevated)]"
+            className="px-3 py-1.5 text-xs hover:bg-[var(--styopify-surface-elevated)]"
             style={{ borderRadius: 'var(--styopify-radius-sm)' }}
           >
             Backup &amp; Restore
@@ -255,6 +261,7 @@ export function IntegrationsPage({
       <DiscordPresenceStudio
         enabled={discordPresenceEnabled}
         config={discordConfig}
+        customPresets={discordCustomPresets}
         currentTrack={currentTrack}
         isPlaying={isPlaying}
         currentTime={currentTime}
@@ -262,6 +269,7 @@ export function IntegrationsPage({
         accentColor={accentColor}
         onToggleEnabled={onToggleDiscordPresence}
         onUpdateConfig={onUpdateDiscordConfig}
+        onSaveCustomPresets={onSaveDiscordCustomPresets}
       />
 
       {/* Audio Quality + Scrobbling Grid */}
@@ -405,7 +413,7 @@ export function IntegrationsPage({
             <div>
               <h2 className="font-display text-base font-bold">Scrobbling (Last.fm / Libre.fm)</h2>
               <p className="text-xs text-[var(--styopify-text-muted)] mt-0.5">
-                Offline-resilient scrobbling with automatic SQLite retry queue.
+                Keep your listening history in sync. Pending plays are sent when you reconnect.
               </p>
             </div>
             <button

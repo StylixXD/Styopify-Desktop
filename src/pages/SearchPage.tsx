@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api/client';
 import { MOOD_AND_MOMENTS } from '../core/moodCatalog';
+import { streamPrefetcher } from '../core/prefetchController';
 import { formatDuration } from '../core/queueLogic';
 import type {
   ArtistBio,
@@ -148,6 +149,22 @@ export function SearchPage({
       setLocalTracks(res.localTracks || []);
       setPlaylists(res.playlists || []);
       setOnlineItems(res.onlineItems || []);
+      if (onlineProvidersEnabled && (res.onlineItems || []).length > 0) {
+        for (const topItem of (res.onlineItems || []).filter((i) => i.streamable).slice(0, 2)) {
+          streamPrefetcher.trigger(
+            {
+              id: topItem.id,
+              provider: topItem.provider,
+              title: topItem.title,
+              artist: topItem.artist,
+              durationSec: topItem.durationSec || undefined,
+              videoId: topItem.videoId,
+              encryptedMediaUrl: topItem.encryptedMediaUrl,
+            },
+            (payload) => api.prefetchOnlineStream(payload)
+          );
+        }
+      }
       setCollectionHeader(
         res.collectionTitle
           ? { title: res.collectionTitle, subtitle: res.collectionSubtitle || '' }
@@ -288,11 +305,30 @@ export function SearchPage({
         ? item.versionKind.replace('-', ' ')
         : null;
 
+    const triggerHover = () => {
+      if (!onlineProvidersEnabled || !item.streamable) return;
+      streamPrefetcher.scheduleHover(
+        {
+          id: item.id,
+          provider: item.provider,
+          title: item.title,
+          artist: item.artist,
+          durationSec: item.durationSec || undefined,
+          videoId: item.videoId,
+          encryptedMediaUrl: item.encryptedMediaUrl,
+        },
+        (payload) => api.prefetchOnlineStream(payload)
+      );
+    };
+
     return (
       <div
         key={item.id}
         role="button"
         tabIndex={0}
+        onMouseEnter={triggerHover}
+        onFocus={triggerHover}
+        onMouseLeave={() => streamPrefetcher.cancelHover(item)}
         onClick={() => {
           if (item.streamable) void handlePlayOnline(item);
           else if (item.browseId) void handleBrowse(item);
@@ -323,7 +359,7 @@ export function SearchPage({
             </div>
             <div className="text-xs text-[var(--styopify-text-muted)] truncate">
               {item.artist}
-              {item.album ? ` · ${item.album}` : ''}
+              {item.album && !/^[,.\-•·\s&/]+$/.test(item.album) ? ` · ${item.album}` : ''}
               {versionTag ? ` · ${versionTag}` : ''}
             </div>
           </div>

@@ -240,10 +240,10 @@ export function CustomizationPage({
         </section>
       </div>
 
-      {/* All 9 Player Styles */}
+      {/* All 10 Player Styles */}
       <section className="styopify-card p-5 space-y-3.5">
         <div>
-          <h2 className="font-display text-sm font-bold">Player Deck Styles (9 Layouts)</h2>
+          <h2 className="font-display text-sm font-bold">Player Deck Styles (10 Layouts)</h2>
           <p className="text-xs text-[var(--styopify-text-muted)]">
             Choose your expanded Now Playing deck — saves immediately and applies everywhere.
           </p>
@@ -394,6 +394,7 @@ export function CustomizationPage({
             </div>
           </div>
         </section>
+
 
         <section className="styopify-card p-5 space-y-5">
           <h2 className="font-display text-sm font-bold">

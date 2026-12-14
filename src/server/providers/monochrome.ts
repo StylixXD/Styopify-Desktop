@@ -11,7 +11,8 @@ const USER_AGENT = 'Styopify/1.2.0';
 
 export async function searchMonochrome(
   query: string,
-  limit = 12
+  limit = 12,
+  options?: { timeoutMs?: number }
 ): Promise<{ items: OnlineTrackItem[]; error?: string; server: string }> {
   if (isMonochromeRateLimited()) {
     return { items: [], error: 'Lossless catalog is cooling down', server: DEFAULT_MONOCHROME_SERVER };
@@ -24,7 +25,7 @@ export async function searchMonochrome(
   }
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 3000);
+  const timer = setTimeout(() => controller.abort(), options?.timeoutMs ?? 2400);
   try {
     const res = await fetch(url, {
       signal: controller.signal,
@@ -36,7 +37,7 @@ export async function searchMonochrome(
     clearTimeout(timer);
     if (!res.ok) {
       if (res.status === 429 || res.status >= 500) {
-        markMonochromeRateLimited(90_000);
+        markMonochromeRateLimited(180_000);
       }
       return {
         items: [],
@@ -85,7 +86,7 @@ export async function searchMonochrome(
     return { items, server: DEFAULT_MONOCHROME_SERVER };
   } catch (err) {
     clearTimeout(timer);
-    markMonochromeRateLimited(90_000);
+    markMonochromeRateLimited(180_000);
     return {
       items: [],
       server: DEFAULT_MONOCHROME_SERVER,
@@ -176,12 +177,17 @@ export async function resolveMonochromeAudioStream(
       return { ok: false, error: `Stream probe returned HTTP ${res.status}` };
     }
     const ct = (res.headers.get('content-type') || '').toLowerCase();
-    if (ct.includes('text/html') || ct.includes('application/json') || ct.includes('text/plain')) {
+    if (
+      ct.includes('text/html') ||
+      ct.includes('application/json') ||
+      ct.includes('text/plain') ||
+      ct.includes('xml')
+    ) {
       return { ok: false, error: 'Stream returned non-audio content' };
     }
     const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length < 16) {
-      return { ok: false, error: 'Stream returned empty audio header' };
+    if (buf.length < 16 || buf.slice(0, 6).toString('utf8').toLowerCase().includes('<mpd')) {
+      return { ok: false, error: 'Stream returned non-playable or empty header' };
     }
     const mimeType = detectAudioMimeFromMagic(buf, 'audio/flac');
     return {
@@ -203,7 +209,8 @@ export async function resolveMonochromeAudioStream(
 export async function findBestMonochromeStream(
   title: string,
   artist: string,
-  expectedDurationSec?: number
+  expectedDurationSec?: number,
+  options?: { fastMode?: boolean }
 ): Promise<{
   ok: boolean;
   streamUrl?: string;
@@ -211,6 +218,7 @@ export async function findBestMonochromeStream(
   qualityLabel?: string;
   matchedTitle?: string;
   matchedArtist?: string;
+  durationSec?: number;
   score?: number;
 }> {
   if (isMonochromeRateLimited()) return { ok: false };
@@ -246,9 +254,11 @@ export async function findBestMonochromeStream(
 
   const candidates: Array<{ item: OnlineTrackItem; score: number }> = [];
   const seenIds = new Set<string>();
+  const fast = Boolean(options?.fastMode);
 
-  for (const q of queries) {
-    const res = await searchMonochrome(q, 10);
+  for (let qi = 0; qi < (fast ? Math.min(queries.length, 1) : queries.length); qi++) {
+    const q = queries[qi];
+    const res = await searchMonochrome(q, fast ? 6 : 10, { timeoutMs: fast ? 1150 : 2400 });
     for (const item of res.items) {
       if (seenIds.has(item.id)) continue;
       seenIds.add(item.id);
@@ -272,7 +282,8 @@ export async function findBestMonochromeStream(
       );
       candidates.push({ item, score });
     }
-    if (candidates.some((c) => c.score >= 88)) break;
+    if (candidates.some((c) => c.score >= (fast ? 82 : 88))) break;
+    if (fast && qi === 0 && candidates.some((c) => c.score >= 76)) break;
   }
 
   candidates.sort((a, b) => b.score - a.score);
@@ -293,6 +304,7 @@ export async function findBestMonochromeStream(
       qualityLabel: direct.qualityLabel || 'FLAC Lossless',
       matchedTitle: best.item.title,
       matchedArtist: best.item.artist,
+      durationSec: best.item.durationSec,
       score: best.score,
     };
   }

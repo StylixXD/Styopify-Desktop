@@ -221,3 +221,58 @@ export async function fetchJioSaavnTrending(): Promise<{ section: DiscoverSectio
     },
   };
 }
+
+export async function fetchJioSaavnCatalogSections(
+  tab: 'home' | 'explore' | 'charts'
+): Promise<DiscoverSection[]> {
+  if (tab === 'home') {
+    const [trend, bollywood] = await Promise.all([
+      fetchJioSaavnTrending(),
+      searchJioSaavn('Bollywood top hits', 10),
+    ]);
+    const out: DiscoverSection[] = [];
+    if (trend.section) {
+      out.push({
+        ...trend.section,
+        title: 'Trending Worldwide',
+        subtitle: 'Popular right now',
+      });
+    }
+    if (bollywood.items.length > 0) {
+      out.push({
+        id: 'jiosaavn-popular-mix',
+        title: 'Popular Favorites',
+        subtitle: 'Instant 320 kbps studio picks',
+        provider: 'jiosaavn',
+        items: bollywood.items.slice(0, 10),
+      });
+    }
+    return out;
+  }
+
+  const queries =
+    tab === 'charts'
+      ? [
+          { id: 'charts-global', title: 'Global Top Hits', subtitle: 'Most played tracks worldwide', q: 'Top Global Hits 2025' },
+          { id: 'charts-hindi', title: 'Top Hindi Charts', subtitle: 'Trending Bollywood hits', q: 'Hindi Top 50' },
+        ]
+      : [
+          { id: 'explore-moods', title: 'New Releases & Vibes', subtitle: 'Fresh studio tracks ready to stream', q: 'New Releases Hits' },
+          { id: 'explore-chill', title: 'Late Night Chill', subtitle: 'Ambient, acoustic & lo-fi essentials', q: 'Chill Hits Acoustic' },
+        ];
+
+  const settled = await Promise.all(queries.map((cfg) => searchJioSaavn(cfg.q, 10).catch(() => ({ items: [] }))));
+  const out: DiscoverSection[] = [];
+  settled.forEach((res, idx) => {
+    if (res.items.length > 0) {
+      out.push({
+        id: queries[idx].id,
+        title: queries[idx].title,
+        subtitle: queries[idx].subtitle,
+        provider: 'jiosaavn',
+        items: res.items.slice(0, 10),
+      });
+    }
+  });
+  return out;
+}

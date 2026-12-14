@@ -87,7 +87,7 @@ export function PlaylistsPage({
     setNewName('');
     setNewDesc('');
     setCreating(false);
-    setStatusMsg('Playlist created and persisted in SQLite.');
+    setStatusMsg('Playlist created.');
   };
 
   const handleImportUrl = async (e: React.FormEvent) => {

@@ -9,6 +9,7 @@ import {
   Search,
   Trash2,
 } from 'lucide-react';
+import { formatUserFacingError } from '../core/errorHandling';
 import type { DownloadJob, NavPage, StreamBitrateOption } from '../core/types';
 import { TrackArtwork } from '../components/TrackArtwork';
 
@@ -189,7 +190,7 @@ export function DownloadsPage({
 
                     {isFailed && (
                       <div className="text-[11px] text-red-400 flex items-center gap-1">
-                        <AlertCircle size={12} /> {job.error || 'Download interrupted'}
+                        <AlertCircle size={12} /> {formatUserFacingError(job.error, 'Download interrupted.')}
                       </div>
                     )}
                   </div>

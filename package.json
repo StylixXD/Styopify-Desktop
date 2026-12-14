@@ -13,7 +13,7 @@
   "desktopName": "styopify.desktop",
   "license": "GPL-3.0-or-later",
   "private": true,
-  "version": "1.2.1",
+  "version": "1.0.0",
   "type": "module",
   "main": "electron/main.mjs",
   "engines": {
@@ -24,7 +24,8 @@
     "start": "NODE_ENV=production tsx server.ts",
     "build": "vite build",
     "build:server": "esbuild server.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist-server/server.mjs --external:vite --banner:js=\"import { createRequire as __styopifyCreateRequire } from 'node:module'; const require = __styopifyCreateRequire(import.meta.url);\"",
-    "build:desktop": "npm run build && npm run build:server",
+    "build:updater": "esbuild electron/updaterRuntime.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist-server/updater.mjs --external:electron --banner:js=\"import { createRequire as __styopifyUpdaterRequire } from 'node:module'; const require = __styopifyUpdaterRequire(import.meta.url);\"",
+    "build:desktop": "npm run build && npm run build:server && npm run build:updater",
     "icons": "node scripts/generate-icons.mjs",
     "dist:linux": "npm run build:desktop && electron-builder --linux deb rpm AppImage tar.gz --publish never",
     "dist:win": "npm run build:desktop && electron-builder --win nsis zip --publish never",
@@ -37,8 +38,11 @@
     "clean": "rm -rf dist dist-server release"
   },
   "dependencies": {
+    "@fontsource-variable/outfit": "^5.3.1",
+    "@fontsource-variable/plus-jakarta-sans": "^5.3.1",
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",
+    "electron-updater": "^6.8.11",
     "express": "^4.21.2",
     "lucide-react": "^0.546.0",
     "multer": "^2.5.0",

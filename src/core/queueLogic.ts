@@ -80,6 +80,27 @@ export function getNextTrackId(
   return null;
 }
 
+/**
+ * Peeks the next upcoming track ID for preloading without mutating the persistent shuffle bag.
+ */
+export function peekNextQueueTrackId(params: {
+  queue: string[];
+  currentTrackId: string | null;
+  repeatMode: RepeatMode;
+  shuffle: boolean;
+  shuffleRemainingIds: string[];
+}): string | null {
+  const { queue, currentTrackId, repeatMode, shuffle, shuffleRemainingIds } = params;
+  if (queue.length === 0 || !currentTrackId) return null;
+  if (repeatMode === 'one') return currentTrackId;
+  if (shuffle && queue.length > 1 && shuffleRemainingIds.length > 0) {
+    const scope = new Set(queue);
+    const nextInBag = shuffleRemainingIds.find((id) => scope.has(id) && id !== currentTrackId);
+    if (nextInBag) return nextInBag;
+  }
+  return getNextTrackId(queue, currentTrackId, repeatMode, false);
+}
+
 export function getPreviousTrackId(
   queue: string[],
   currentTrackId: string | null,

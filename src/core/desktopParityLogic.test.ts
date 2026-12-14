@@ -53,8 +53,15 @@ test('computeTransitionPlan triggers pre-end transitions for crossfade, automix,
   assert.equal(manualCrossfade.effectiveFadeSec, 8);
 
   const gapless = computeTransitionPlan('gapless', 0, 180, 179.9);
-  assert.equal(gapless.shouldTrigger, true);
-  assert.equal(gapless.effectiveFadeSec, 0.12);
+  assert.equal(gapless.shouldTrigger, false);
+  assert.equal(gapless.effectiveFadeSec, 0);
+
+  const zeroFade = computeTransitionPlan('crossfade', 0, 180, 179.5);
+  assert.equal(zeroFade.shouldTrigger, false);
+  assert.equal(zeroFade.effectiveFadeSec, 0);
+
+  const seekingNearEnd = computeTransitionPlan('crossfade', 6, 180, 177.0, true);
+  assert.equal(seekingNearEnd.shouldTrigger, false);
 
   const off = computeTransitionPlan('off', 8, 180, 179.9);
   assert.equal(off.shouldTrigger, false);

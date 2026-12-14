@@ -89,6 +89,7 @@ export function resolvePlaybackTransition(
       };
 
     case 'crossfade':
+    case 'auto-advance':
     case 'media-control':
       return {
         shouldTouchAudio: true,
@@ -118,5 +119,36 @@ export class PlaybackGenerationGuard {
 
   current(): number {
     return this.seq;
+  }
+}
+
+/**
+ * Coordinates end-of-track transitions so a pre-end crossfade trigger and the natural HTMLAudioElement
+ * 'ended' event never double-advance the playback queue.
+ */
+export class AutoAdvanceCoordinator {
+  private handledTrackKey: string | null = null;
+
+  beginTrack(trackId: string, generation: number): void {
+    void trackId;
+    void generation;
+    this.handledTrackKey = null;
+  }
+
+  tryClaimAdvance(trackId: string | null, generation: number): boolean {
+    if (!trackId) return false;
+    const key = `${generation}:${trackId}`;
+    if (this.handledTrackKey === key) return false;
+    this.handledTrackKey = key;
+    return true;
+  }
+
+  hasClaimed(trackId: string | null, generation: number): boolean {
+    if (!trackId) return false;
+    return this.handledTrackKey === `${generation}:${trackId}`;
+  }
+
+  reset(): void {
+    this.handledTrackKey = null;
   }
 }

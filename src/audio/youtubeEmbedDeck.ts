@@ -257,7 +257,7 @@ export class YouTubeEmbedDeck {
       return;
     }
     this.stopPolling();
-    this.callbacks.onError('Unable to stream this track right now. Try retrying or skipping to the next track.');
+    this.callbacks.onError('This recording could not be streamed from its source.');
   }
 
   async load(
@@ -270,7 +270,7 @@ export class YouTubeEmbedDeck {
   ): Promise<void> {
     const cleanIds = Array.from(new Set(videoIds.filter((v) => /^[a-zA-Z0-9_-]{6,20}$/.test(v))));
     if (cleanIds.length === 0) {
-      this.callbacks.onError('Unable to stream this track right now. Try retrying or skipping to the next track.');
+      this.callbacks.onError('This recording could not be streamed from its source.');
       return;
     }
 
@@ -384,7 +384,7 @@ export class YouTubeEmbedDeck {
       });
     } catch {
       if (!this.active || this.loadSeq !== seq) return;
-      this.callbacks.onError('Unable to stream this track right now. Try retrying or skipping to the next track.');
+      this.callbacks.onError('This recording could not be streamed from its source.');
     }
   }
 

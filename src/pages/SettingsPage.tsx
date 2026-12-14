@@ -33,11 +33,13 @@ import {
 import { api } from '../api/client';
 import { STYOPIFY_PLAYER_STYLES } from '../core/colorLogic';
 import { searchSettings } from '../core/settingsSearch';
+import { describePackageFormatLabel } from '../core/updaterLogic';
 import {
   DEFAULT_DISCORD_CONFIG,
   DEFAULT_LYRICS_ENABLED_PROVIDERS,
   DEFAULT_LYRICS_PROVIDER_ORDER,
   type AppSettings,
+  type AutoUpdateState,
   type BackupSummary,
   type FontFamilyOption,
   type HomeStyle,
@@ -75,10 +77,17 @@ interface SettingsPageProps {
     runtime: string;
     os: string;
     arch: string;
+    version?: string;
     sqliteEngine: string;
     audioEngine: string;
     dataDir?: string;
   } | null;
+  updaterState?: AutoUpdateState | null;
+  onCheckForUpdates?: () => Promise<void>;
+  onDownloadUpdate?: () => Promise<void>;
+  onInstallUpdate?: () => Promise<void>;
+  onOpenReleasesPage?: (url?: string) => Promise<void>;
+  onOpenReleaseNotes?: () => void;
   accentColor: string;
   onSaveSettings: (patch: Partial<AppSettings>) => Promise<void>;
   onAfterRestore: () => Promise<void>;
@@ -87,7 +96,8 @@ interface SettingsPageProps {
 
 const TABS = [
   { id: 'playback', label: 'Playback', sub: 'Smart Shuffle & transitions', icon: Play },
-  { id: 'nowplaying', label: 'Now Playing', sub: '9 styles & 7 visualizers', icon: Music },
+  { id: 'nowplaying', label: 'Now Playing', sub: '10 styles & 7 visualizers', icon: Music },
+  { id: 'playerbar', label: 'Player Bar', sub: 'Bar variants & modules', icon: Sliders },
   { id: 'lyrics', label: 'Lyrics', sub: 'Providers, sync & translation', icon: Captions },
   { id: 'appearance', label: 'Appearance', sub: 'Blur, typography & layouts', icon: Palette },
   { id: 'search', label: 'Search & Match', sub: 'Original studio priority', icon: Search },
@@ -107,6 +117,12 @@ export function SettingsPage({
   currentTime,
   duration,
   platformInfo,
+  updaterState = null,
+  onCheckForUpdates,
+  onDownloadUpdate,
+  onInstallUpdate,
+  onOpenReleasesPage,
+  onOpenReleaseNotes,
   accentColor,
   onSaveSettings,
   onAfterRestore,
@@ -260,7 +276,7 @@ export function SettingsPage({
         <div>
           <h1 className="font-display text-2xl font-bold tracking-tight">Settings</h1>
           <p className="text-xs text-[var(--styopify-text-muted)] mt-1">
-            All changes save immediately to local SQLite and persist across tabs and restarts.
+            All changes save automatically and persist across restarts.
           </p>
         </div>
 
@@ -275,7 +291,7 @@ export function SettingsPage({
             placeholder="Search settings (shuffle, lyrics, bubble, discord)..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            className="w-full pl-9 pr-8 py-2.5 text-xs bg-[#1c1c1e] border border-white/10 rounded-full focus:outline-none focus:border-white/30"
+            className="w-full pl-9 pr-8 py-2.5 text-xs bg-[var(--styopify-surface)] border border-[var(--styopify-border)] rounded-full focus:outline-none focus:border-white/30"
           />
           {searchQuery && (
             <button
@@ -294,7 +310,7 @@ export function SettingsPage({
       {searchQuery.trim() && (
         <section
           aria-label="Settings Search Results"
-          className="p-4 bg-[#1c1c1e] border border-white/15 space-y-2.5"
+          className="p-4 bg-[var(--styopify-surface)] border border-[var(--styopify-border)] space-y-2.5"
           style={{ borderRadius: 'var(--styopify-radius)' }}
         >
           <div className="text-[11px] font-semibold text-[var(--styopify-text-muted)]">
@@ -319,7 +335,7 @@ export function SettingsPage({
                     }
                     setSearchQuery('');
                   }}
-                  className="p-3 text-left bg-[#0d0d0e] border border-white/10 hover:border-white/35 transition-colors"
+                  className="p-3 text-left bg-[var(--styopify-surface-elevated)] border border-[var(--styopify-border)] hover:border-white/35 transition-colors"
                   style={{ borderRadius: 'var(--styopify-radius-sm)' }}
                 >
                   <div className="flex items-center justify-between gap-2">
@@ -358,15 +374,15 @@ export function SettingsPage({
                 className="flex items-center gap-3 px-3 py-2.5 text-left shrink-0 lg:w-full border transition-colors"
                 style={{
                   borderRadius: 'var(--styopify-radius)',
-                  borderColor: active ? accentColor : 'rgba(255,255,255,0.08)',
-                  backgroundColor: active ? '#1c1c1e' : 'rgba(28,28,30,0.52)',
+                  borderColor: active ? accentColor : 'var(--styopify-border)',
+                  backgroundColor: active ? 'var(--styopify-surface)' : 'transparent',
                 }}
               >
                 <span
-                  className="w-8 h-8 rounded-full shrink-0 flex items-center justify-center"
+                  className="w-8 h-8 rounded-full shrink-0 flex items-center justify-center border border-[var(--styopify-border)]"
                   style={{
-                    backgroundColor: active ? accentColor : 'rgba(255,255,255,0.9)',
-                    color: active ? 'var(--styopify-accent-ink)' : '#0d0d0e',
+                    backgroundColor: active ? accentColor : 'var(--styopify-surface-elevated)',
+                    color: active ? 'var(--styopify-accent-ink)' : 'var(--styopify-text)',
                   }}
                 >
                   <Icon size={15} />
@@ -389,7 +405,7 @@ export function SettingsPage({
               {/* Smart Shuffle Card */}
               <section
                 data-setting-card="smart-shuffle"
-                className={`p-5 bg-[#1c1c1e] border border-white/10 space-y-4 ${cardHighlightClass('smart-shuffle')}`}
+                className={`p-5 space-y-4 ${cardHighlightClass('smart-shuffle')}`}
                 style={{
                   borderRadius: 'var(--styopify-radius)',
                   ...(highlightedId === 'smart-shuffle' ? { boxShadow: `0 0 0 2px ${accentColor}` } : {}),
@@ -419,7 +435,7 @@ export function SettingsPage({
                           style={{
                             borderRadius: 'var(--styopify-radius-sm)',
                             borderColor: active ? accentColor : 'rgba(255,255,255,0.12)',
-                            backgroundColor: active ? accentColor : '#0d0d0e',
+                            backgroundColor: active ? accentColor : 'var(--styopify-surface-elevated)',
                             color: active ? 'var(--styopify-accent-ink)' : 'var(--styopify-text-muted)',
                           }}
                         >
@@ -500,12 +516,12 @@ export function SettingsPage({
                   While you listen
                 </h2>
                 <div
-                  className="bg-[#1c1c1e] border border-white/10 divide-y divide-white/10"
+                  className="divide-y divide-[var(--styopify-border)]"
                   style={{ borderRadius: 'var(--styopify-radius)' }}
                 >
                   <div className="p-4 flex items-center justify-between gap-3">
                     <div className="flex items-center gap-3 min-w-0">
-                      <span className="w-8 h-8 rounded-full bg-white/90 text-[#0d0d0e] flex items-center justify-center shrink-0">
+                      <span className="w-8 h-8 rounded-full bg-[var(--styopify-surface-elevated)] text-[var(--styopify-text)] border border-[var(--styopify-border)] flex items-center justify-center shrink-0">
                         <ListMusic size={15} />
                       </span>
                       <div className="min-w-0">
@@ -526,7 +542,7 @@ export function SettingsPage({
 
                   <div className="p-4 flex items-center justify-between gap-3">
                     <div className="flex items-center gap-3 min-w-0">
-                      <span className="w-8 h-8 rounded-full bg-white/90 text-[#0d0d0e] flex items-center justify-center shrink-0">
+                      <span className="w-8 h-8 rounded-full bg-[var(--styopify-surface-elevated)] text-[var(--styopify-text)] border border-[var(--styopify-border)] flex items-center justify-center shrink-0">
                         <VolumeX size={15} />
                       </span>
                       <div className="min-w-0">
@@ -547,13 +563,13 @@ export function SettingsPage({
 
                   <div className="p-4 flex items-center justify-between gap-3">
                     <div className="flex items-center gap-3 min-w-0">
-                      <span className="w-8 h-8 rounded-full bg-white/90 text-[#0d0d0e] flex items-center justify-center shrink-0">
+                      <span className="w-8 h-8 rounded-full bg-[var(--styopify-surface-elevated)] text-[var(--styopify-text)] border border-[var(--styopify-border)] flex items-center justify-center shrink-0">
                         <Repeat size={15} />
                       </span>
                       <div className="min-w-0">
                         <div className="text-sm font-medium">Save player&apos;s last state</div>
                         <div className="text-[11px] text-[var(--styopify-text-muted)]">
-                          Persists queue, position, shuffle bag, and repeat mode in SQLite across restarts.
+                          Restores your queue, playback position, shuffle order, and repeat mode when reopening.
                         </div>
                       </div>
                     </div>
@@ -568,7 +584,7 @@ export function SettingsPage({
 
                   <div className="p-4 flex items-center justify-between gap-3">
                     <div className="flex items-center gap-3 min-w-0">
-                      <span className="w-8 h-8 rounded-full bg-white/90 text-[#0d0d0e] flex items-center justify-center shrink-0">
+                      <span className="w-8 h-8 rounded-full bg-[var(--styopify-surface-elevated)] text-[var(--styopify-text)] border border-[var(--styopify-border)] flex items-center justify-center shrink-0">
                         <Shuffle size={15} />
                       </span>
                       <div className="min-w-0">
@@ -589,7 +605,7 @@ export function SettingsPage({
 
                   <div className="p-4 flex items-center justify-between gap-3">
                     <div className="flex items-center gap-3 min-w-0">
-                      <span className="w-8 h-8 rounded-full bg-white/90 text-[#0d0d0e] flex items-center justify-center shrink-0">
+                      <span className="w-8 h-8 rounded-full bg-[var(--styopify-surface-elevated)] text-[var(--styopify-text)] border border-[var(--styopify-border)] flex items-center justify-center shrink-0">
                         <Layers size={15} />
                       </span>
                       <div className="min-w-0">
@@ -610,7 +626,7 @@ export function SettingsPage({
 
                   <div className="p-4 flex items-center justify-between gap-3">
                     <div className="flex items-center gap-3 min-w-0">
-                      <span className="w-8 h-8 rounded-full bg-white/90 text-[#0d0d0e] flex items-center justify-center shrink-0">
+                      <span className="w-8 h-8 rounded-full bg-[var(--styopify-surface-elevated)] text-[var(--styopify-text)] border border-[var(--styopify-border)] flex items-center justify-center shrink-0">
                         <Radio size={15} />
                       </span>
                       <div className="min-w-0">
@@ -637,28 +653,24 @@ export function SettingsPage({
                   When a song won&apos;t play
                 </h2>
                 <div
-                  className="bg-[#1c1c1e] border border-white/10 divide-y divide-white/10"
+                  className="divide-y divide-[var(--styopify-border)]"
                   style={{ borderRadius: 'var(--styopify-radius)' }}
                 >
                   <div className="p-4 flex items-center justify-between gap-3">
                     <div className="flex items-center gap-3 min-w-0">
-                      <span className="w-8 h-8 rounded-full bg-white/90 text-[#0d0d0e] flex items-center justify-center shrink-0">
+                      <span className="w-8 h-8 rounded-full bg-[var(--styopify-surface-elevated)] text-[var(--styopify-text)] border border-[var(--styopify-border)] flex items-center justify-center shrink-0">
                         <AlertCircle size={15} />
                       </span>
                       <div className="min-w-0">
-                        <div className="text-sm font-medium">Don&apos;t skip on failure</div>
+                        <div className="text-sm font-medium">Preserve queue on playback failure</div>
                         <div className="text-[11px] text-[var(--styopify-text-muted)]">
-                          Holds the current track and offers retry instead of advancing immediately.
+                          Always keeps your selected track in the queue at its current position and offers same-track recovery instead of auto-skipping.
                         </div>
                       </div>
                     </div>
-                    <ToggleSwitch
-                      id="pb-dont-skip-fail"
-                      size="sm"
-                      checked={Boolean(settings.dontSkipOnFailure)}
-                      onChange={(v) => void onSaveSettings({ dontSkipOnFailure: v })}
-                      ariaLabel="Don't skip on failure"
-                    />
+                    <span className="shrink-0 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-300">
+                      Always Active
+                    </span>
                   </div>
 
                   <div className="p-4 space-y-2">
@@ -687,7 +699,7 @@ export function SettingsPage({
               {/* Transitions & Default Audio Quality */}
               <section
                 data-setting-card="playback-transitions"
-                className={`p-5 bg-[#1c1c1e] border border-white/10 space-y-4 ${cardHighlightClass('playback-transitions')}`}
+                className={`p-5 space-y-4 ${cardHighlightClass('playback-transitions')}`}
                 style={{ borderRadius: 'var(--styopify-radius)' }}
               >
                 <div className="space-y-3">
@@ -723,7 +735,7 @@ export function SettingsPage({
                           style={{
                             borderRadius: 'var(--styopify-radius-sm)',
                             borderColor: active ? accentColor : 'rgba(255,255,255,0.12)',
-                            backgroundColor: active ? accentColor : '#0d0d0e',
+                            backgroundColor: active ? accentColor : 'var(--styopify-surface-elevated)',
                             color: active ? 'var(--styopify-accent-ink)' : 'var(--styopify-text-muted)',
                           }}
                         >
@@ -760,7 +772,7 @@ export function SettingsPage({
                           style={{
                             borderRadius: 'var(--styopify-radius-sm)',
                             borderColor: active ? accentColor : 'rgba(255,255,255,0.12)',
-                            backgroundColor: active ? accentColor : '#0d0d0e',
+                            backgroundColor: active ? accentColor : 'var(--styopify-surface-elevated)',
                             color: active ? 'var(--styopify-accent-ink)' : 'var(--styopify-text-muted)',
                           }}
                         >
@@ -779,7 +791,7 @@ export function SettingsPage({
             <div className="space-y-5">
               <section
                 data-setting-card="player-style"
-                className="p-5 bg-[#1c1c1e] border border-white/10 space-y-4"
+                className="p-5 space-y-4"
                 style={{ borderRadius: 'var(--styopify-radius)' }}
               >
                 <h2 className="font-display text-sm font-bold">Player Deck Style</h2>
@@ -796,7 +808,7 @@ export function SettingsPage({
                         style={{
                           borderRadius: 'var(--styopify-radius-sm)',
                           borderColor: active ? accentColor : 'rgba(255,255,255,0.12)',
-                          backgroundColor: active ? accentColor : '#0d0d0e',
+                          backgroundColor: active ? accentColor : 'var(--styopify-surface-elevated)',
                           color: active ? 'var(--styopify-accent-ink)' : 'var(--styopify-text-muted)',
                         }}
                       >
@@ -809,7 +821,7 @@ export function SettingsPage({
 
               <section
                 data-setting-card="visualizer"
-                className="p-5 bg-[#1c1c1e] border border-white/10 space-y-4"
+                className="p-5 space-y-4"
                 style={{ borderRadius: 'var(--styopify-radius)' }}
               >
                 <div className="flex items-center justify-between gap-3">
@@ -852,7 +864,7 @@ export function SettingsPage({
                         style={{
                           borderRadius: 'var(--styopify-radius-sm)',
                           borderColor: active ? accentColor : 'rgba(255,255,255,0.12)',
-                          backgroundColor: active ? accentColor : '#0d0d0e',
+                          backgroundColor: active ? accentColor : 'var(--styopify-surface-elevated)',
                           color: active ? 'var(--styopify-accent-ink)' : 'var(--styopify-text-muted)',
                         }}
                       >
@@ -877,7 +889,7 @@ export function SettingsPage({
                             style={{
                               borderRadius: 'var(--styopify-radius-sm)',
                               borderColor: active ? accentColor : 'rgba(255,255,255,0.12)',
-                              backgroundColor: active ? accentColor : '#0d0d0e',
+                              backgroundColor: active ? accentColor : 'var(--styopify-surface-elevated)',
                               color: active ? 'var(--styopify-accent-ink)' : 'var(--styopify-text-muted)',
                             }}
                           >
@@ -901,7 +913,7 @@ export function SettingsPage({
                             style={{
                               borderRadius: 'var(--styopify-radius-sm)',
                               borderColor: active ? accentColor : 'rgba(255,255,255,0.12)',
-                              backgroundColor: active ? accentColor : '#0d0d0e',
+                              backgroundColor: active ? accentColor : 'var(--styopify-surface-elevated)',
                               color: active ? 'var(--styopify-accent-ink)' : 'var(--styopify-text-muted)',
                             }}
                           >
@@ -975,12 +987,131 @@ export function SettingsPage({
             </div>
           )}
 
+          {/* 2b. PLAYER BAR SETTINGS */}
+          {activeTab === 'playerbar' && (
+            <div className="space-y-5">
+              <section
+                data-setting-card="player-bar-modules"
+                className="p-5 space-y-4"
+                style={{ borderRadius: 'var(--styopify-radius)' }}
+              >
+                <div>
+                  <h2 className="font-display text-sm font-bold">Player Bar Modules</h2>
+                  <p className="text-xs text-[var(--styopify-text-muted)]">
+                    Modules can be hidden independently and the bar reflows to keep the transport centred.
+                  </p>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-3">
+                  {[
+                    { key: 'playerBarShowArtwork', label: 'Album Artwork', description: 'Cover thumbnail beside the track info.', bool: false },
+                    { key: 'playerBarShowLike', label: 'Like Button', description: 'Quick like/unlike next to the track info.', bool: false },
+                    { key: 'playerBarShowShuffle', label: 'Shuffle', description: 'Shuffle toggle in the transport cluster.', bool: false },
+                    { key: 'playerBarShowRepeat', label: 'Repeat', description: 'Repeat mode cycle in the transport cluster.', bool: false },
+                    { key: 'playerBarShowQueue', label: 'Queue Button', description: 'Opens the playback queue.', bool: false },
+                    { key: 'playerBarShowStudio', label: 'Studio Shortcuts', description: 'Lyrics Studio and Audio Lab quick actions.', bool: false },
+                    { key: 'playerBarShowVisualizer', label: 'Spectrum Mini-Visualizer', description: 'Live FFT bars at the right of the bar.', bool: false },
+                    { key: 'playerBarShowVolume', label: 'Volume Slider', description: 'Mute toggle plus master volume.', bool: false },
+                    { key: 'playerBarShowTime', label: 'Elapsed / Total Time', description: 'Timestamps on both sides of the seek bar.', bool: false },
+                    { key: 'playerBarShowQuality', label: 'Audio Quality Badge', description: 'Real codec/bitrate descriptor; hidden when unknown.', bool: false },
+                    { key: 'playerBarCentered', label: 'Wide Centred Transport', description: 'Gives the transport cluster more room in the middle of the bar.', bool: true },
+                    { key: 'playerBarAutoHide', label: 'Dim When Idle', description: 'Fades the bar until you hover or focus it.', bool: true },
+                  ].map((m) => {
+                    const current = (settings as unknown as Record<string, unknown>)[m.key];
+                    const checked = m.bool ? Boolean(current) : current !== false;
+                    return (
+                      <ToggleSwitch
+                        key={m.key}
+                        size="sm"
+                        checked={checked}
+                        onChange={(val) => {
+                          const patch = { [m.key]: val } as Partial<AppSettings>;
+                          void onSaveSettings(patch);
+                        }}
+                        label={m.label}
+                        description={m.description}
+                      />
+                    );
+                  })}
+                </div>
+              </section>
+
+              <section
+                data-setting-card="player-bar-progress"
+                className="p-5 space-y-4"
+                style={{ borderRadius: 'var(--styopify-radius)' }}
+              >
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="space-y-2">
+                    <div className="text-xs text-[var(--styopify-text-muted)]">Progress Style</div>
+                    <div className="flex gap-1.5">
+                      {(
+                        [
+                          { id: 'line', label: 'Line' },
+                          { id: 'wave', label: 'Wave' },
+                        ] as const
+                      ).map((opt) => {
+                        const active = (settings.playerBarProgressStyle || 'wave') === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => void onSaveSettings({ playerBarProgressStyle: opt.id })}
+                            className="px-3 py-1.5 text-xs font-medium border styopify-transition"
+                            style={{
+                              borderRadius: 'var(--styopify-radius-sm)',
+                              borderColor: active ? accentColor : 'var(--styopify-border)',
+                              backgroundColor: active ? accentColor : 'transparent',
+                              color: active ? 'var(--styopify-accent-ink)' : 'var(--styopify-text)',
+                            }}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="space-y-2">
+                    <div className="text-xs text-[var(--styopify-text-muted)]">Density</div>
+                    <div className="flex gap-1.5">
+                      {(
+                        [
+                          { id: 'compact', label: 'Compact' },
+                          { id: 'comfortable', label: 'Comfortable' },
+                          { id: 'spacious', label: 'Spacious' },
+                        ] as const
+                      ).map((opt) => {
+                        const active = (settings.playerBarDensity || 'comfortable') === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => void onSaveSettings({ playerBarDensity: opt.id })}
+                            className="px-3 py-1.5 text-xs font-medium border styopify-transition"
+                            style={{
+                              borderRadius: 'var(--styopify-radius-sm)',
+                              borderColor: active ? accentColor : 'var(--styopify-border)',
+                              backgroundColor: active ? accentColor : 'transparent',
+                              color: active ? 'var(--styopify-accent-ink)' : 'var(--styopify-text)',
+                            }}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              </section>
+            </div>
+          )}
+
           {/* 3. LYRICS ENGINE */}
           {activeTab === 'lyrics' && (
             <div className="space-y-5">
               <section
                 data-setting-card="lyrics-providers"
-                className="p-5 bg-[#1c1c1e] border border-white/10 space-y-4"
+                className="p-5 space-y-4"
                 style={{ borderRadius: 'var(--styopify-radius)' }}
               >
                 <h2 className="font-display text-sm font-bold">Lyrics Appearance &amp; Live Animation Preview</h2>
@@ -1007,7 +1138,7 @@ export function SettingsPage({
                         style={{
                           borderRadius: 'var(--styopify-radius-sm)',
                           borderColor: active ? accentColor : 'rgba(255,255,255,0.12)',
-                          backgroundColor: active ? accentColor : '#0d0d0e',
+                          backgroundColor: active ? accentColor : 'var(--styopify-surface-elevated)',
                           color: active ? 'var(--styopify-accent-ink)' : 'var(--styopify-text-muted)',
                         }}
                       >
@@ -1032,7 +1163,7 @@ export function SettingsPage({
                             style={{
                               borderRadius: 'var(--styopify-radius-sm)',
                               borderColor: active ? accentColor : 'rgba(255,255,255,0.12)',
-                              backgroundColor: active ? accentColor : '#0d0d0e',
+                              backgroundColor: active ? accentColor : 'var(--styopify-surface-elevated)',
                               color: active ? 'var(--styopify-accent-ink)' : 'var(--styopify-text-muted)',
                             }}
                           >
@@ -1056,7 +1187,7 @@ export function SettingsPage({
                             style={{
                               borderRadius: 'var(--styopify-radius-sm)',
                               borderColor: active ? accentColor : 'rgba(255,255,255,0.12)',
-                              backgroundColor: active ? accentColor : '#0d0d0e',
+                              backgroundColor: active ? accentColor : 'var(--styopify-surface-elevated)',
                               color: active ? 'var(--styopify-accent-ink)' : 'var(--styopify-text-muted)',
                             }}
                           >
@@ -1074,7 +1205,7 @@ export function SettingsPage({
                       id="lyrics-trans-lang"
                       value={settings.lyricsTranslationLang || 'en'}
                       onChange={(e) => void onSaveSettings({ lyricsTranslationLang: e.target.value })}
-                      className="w-full px-2.5 py-1.5 text-xs bg-[#0d0d0e] border border-white/15"
+                      className="w-full px-2.5 py-1.5 text-xs bg-[var(--styopify-surface-elevated)] border border-[var(--styopify-border)]"
                       style={{ borderRadius: 'var(--styopify-radius-sm)' }}
                     >
                       <option value="en">English</option>
@@ -1122,7 +1253,7 @@ export function SettingsPage({
                 </div>
               </section>
 
-              <section className="p-5 bg-[#1c1c1e] border border-white/10 space-y-4" style={{ borderRadius: 'var(--styopify-radius)' }}>
+              <section className="p-5 space-y-4" style={{ borderRadius: 'var(--styopify-radius)' }}>
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <h2 className="font-display text-sm font-bold">Lyrics Providers &amp; Priority</h2>
@@ -1133,7 +1264,7 @@ export function SettingsPage({
                   <button
                     type="button"
                     onClick={() => void handleClearLyricsCache()}
-                    className="px-3 py-1.5 text-xs bg-[#0d0d0e] border border-white/15 hover:text-red-400 flex items-center gap-1.5"
+                    className="px-3 py-1.5 text-xs bg-[var(--styopify-surface-elevated)] border border-[var(--styopify-border)] hover:text-red-400 flex items-center gap-1.5"
                     style={{ borderRadius: 'var(--styopify-radius-sm)' }}
                   >
                     <Trash2 size={12} /> Clear Cache
@@ -1146,7 +1277,7 @@ export function SettingsPage({
                   {providerOrder.map((name, idx) => (
                     <div
                       key={name}
-                      className="px-3 py-2 bg-[#0d0d0e] border border-white/10 flex items-center justify-between gap-3"
+                      className="px-3 py-2 bg-[var(--styopify-surface-elevated)] border border-[var(--styopify-border)] flex items-center justify-between gap-3"
                       style={{ borderRadius: 'var(--styopify-radius-sm)' }}
                     >
                       <div className="flex items-center gap-3 min-w-0">
@@ -1194,7 +1325,7 @@ export function SettingsPage({
             <div className="space-y-5">
               <section
                 data-setting-card="blur"
-                className="p-5 bg-[#1c1c1e] border border-white/10 space-y-4"
+                className="p-5 space-y-4"
                 style={{ borderRadius: 'var(--styopify-radius)' }}
               >
                 <h2 className="font-display text-sm font-bold">Liquid Glass Blur &amp; Surface Opacity</h2>
@@ -1268,7 +1399,7 @@ export function SettingsPage({
 
               <section
                 data-setting-card="theme"
-                className="p-5 bg-[#1c1c1e] border border-white/10 space-y-4"
+                className="p-5 space-y-4"
                 style={{ borderRadius: 'var(--styopify-radius)' }}
               >
                 <h2 className="font-display text-sm font-bold">Typography, Home &amp; Playlist Styles</h2>
@@ -1292,7 +1423,7 @@ export function SettingsPage({
                         style={{
                           borderRadius: 'var(--styopify-radius-sm)',
                           borderColor: active ? accentColor : 'rgba(255,255,255,0.12)',
-                          backgroundColor: active ? accentColor : '#0d0d0e',
+                          backgroundColor: active ? accentColor : 'var(--styopify-surface-elevated)',
                           color: active ? 'var(--styopify-accent-ink)' : 'var(--styopify-text-muted)',
                         }}
                       >
@@ -1323,7 +1454,7 @@ export function SettingsPage({
                             style={{
                               borderRadius: 'var(--styopify-radius-sm)',
                               borderColor: active ? accentColor : 'rgba(255,255,255,0.12)',
-                              backgroundColor: active ? accentColor : '#0d0d0e',
+                              backgroundColor: active ? accentColor : 'var(--styopify-surface-elevated)',
                               color: active ? 'var(--styopify-accent-ink)' : 'var(--styopify-text-muted)',
                             }}
                           >
@@ -1353,7 +1484,7 @@ export function SettingsPage({
                             style={{
                               borderRadius: 'var(--styopify-radius-sm)',
                               borderColor: active ? accentColor : 'rgba(255,255,255,0.12)',
-                              backgroundColor: active ? accentColor : '#0d0d0e',
+                              backgroundColor: active ? accentColor : 'var(--styopify-surface-elevated)',
                               color: active ? 'var(--styopify-accent-ink)' : 'var(--styopify-text-muted)',
                             }}
                           >
@@ -1372,7 +1503,7 @@ export function SettingsPage({
           {activeTab === 'search' && (
             <section
               data-setting-card="original-matching"
-              className="p-5 bg-[#1c1c1e] border border-white/10 space-y-4"
+              className="p-5 space-y-4"
               style={{ borderRadius: 'var(--styopify-radius)' }}
             >
               <h2 className="font-display text-sm font-bold">Original Recording Matching &amp; Music Search</h2>
@@ -1400,7 +1531,7 @@ export function SettingsPage({
             <div className="space-y-5">
               <section
                 data-setting-card="floating-lyrics"
-                className="p-5 bg-[#1c1c1e] border border-white/10 space-y-4"
+                className="p-5 space-y-4"
                 style={{ borderRadius: 'var(--styopify-radius)' }}
               >
                 <div className="flex items-center justify-between gap-3">
@@ -1485,7 +1616,7 @@ export function SettingsPage({
                             style={{
                               borderRadius: 'var(--styopify-radius-sm)',
                               borderColor: active ? accentColor : 'rgba(255,255,255,0.12)',
-                              backgroundColor: active ? accentColor : '#0d0d0e',
+                              backgroundColor: active ? accentColor : 'var(--styopify-surface-elevated)',
                               color: active ? 'var(--styopify-accent-ink)' : 'var(--styopify-text-muted)',
                             }}
                           >
@@ -1509,7 +1640,7 @@ export function SettingsPage({
                             style={{
                               borderRadius: 'var(--styopify-radius-sm)',
                               borderColor: active ? accentColor : 'rgba(255,255,255,0.12)',
-                              backgroundColor: active ? accentColor : '#0d0d0e',
+                              backgroundColor: active ? accentColor : 'var(--styopify-surface-elevated)',
                               color: active ? 'var(--styopify-accent-ink)' : 'var(--styopify-text-muted)',
                             }}
                           >
@@ -1533,7 +1664,7 @@ export function SettingsPage({
                             style={{
                               borderRadius: 'var(--styopify-radius-sm)',
                               borderColor: active ? accentColor : 'rgba(255,255,255,0.12)',
-                              backgroundColor: active ? accentColor : '#0d0d0e',
+                              backgroundColor: active ? accentColor : 'var(--styopify-surface-elevated)',
                               color: active ? 'var(--styopify-accent-ink)' : 'var(--styopify-text-muted)',
                             }}
                           >
@@ -1569,14 +1700,14 @@ export function SettingsPage({
                   />
                 </div>
 
-                <div className="p-3 bg-[#0d0d0e] border border-white/10 rounded-xl text-[11px] text-[var(--styopify-text-muted)] leading-relaxed">
+                <div className="p-3 bg-[var(--styopify-surface-elevated)] border border-[var(--styopify-border)] rounded-xl text-[11px] text-[var(--styopify-text-muted)] leading-relaxed">
                   <span className="font-semibold text-white">Desktop Overlay Compatibility:</span> Native always-on-top floating windows over other apps work directly on Windows 10/11 and Linux X11. On strict Linux Wayland compositors (e.g., GNOME Mutter), global window positioning and always-on-top pinning may be restricted by the compositor unless XWayland or a KWin/Hyprland window rule is enabled.
                 </div>
               </section>
 
               <section
                 data-setting-card="desktop-integration"
-                className="p-5 bg-[#1c1c1e] border border-white/10 space-y-3"
+                className="p-5 bg-[var(--styopify-surface)] border border-[var(--styopify-border)] space-y-3"
                 style={{ borderRadius: 'var(--styopify-radius)' }}
               >
                 <h2 className="font-display text-sm font-bold">Desktop Media &amp; Keyboard Shortcuts</h2>
@@ -1598,7 +1729,7 @@ export function SettingsPage({
                   ].map(([key, desc]) => (
                     <div
                       key={key}
-                      className="flex items-center justify-between px-3 py-2 bg-[#0d0d0e] border border-white/10"
+                      className="flex items-center justify-between px-3 py-2 bg-[var(--styopify-surface-elevated)] border border-[var(--styopify-border)]"
                       style={{ borderRadius: 'var(--styopify-radius-sm)' }}
                     >
                       <span className="text-[var(--styopify-text-muted)]">{desc}</span>
@@ -1616,6 +1747,7 @@ export function SettingsPage({
               <DiscordPresenceStudio
                 enabled={settings.discordPresenceEnabled}
                 config={settings.discordConfig || DEFAULT_DISCORD_CONFIG}
+                customPresets={settings.discordCustomPresets || []}
                 currentTrack={currentTrack}
                 isPlaying={isPlaying}
                 currentTime={currentTime}
@@ -1623,13 +1755,16 @@ export function SettingsPage({
                 accentColor={accentColor}
                 onToggleEnabled={(enabled) => onSaveSettings({ discordPresenceEnabled: enabled })}
                 onUpdateConfig={(discordConfig) => onSaveSettings({ discordConfig })}
+                onSaveCustomPresets={(discordCustomPresets) =>
+                  onSaveSettings({ discordCustomPresets })
+                }
               />
             </div>
           )}
 
           {/* 8. GENERAL */}
           {activeTab === 'general' && (
-            <section className="p-5 bg-[#1c1c1e] border border-white/10 space-y-4" style={{ borderRadius: 'var(--styopify-radius)' }}>
+            <section className="p-5 space-y-4" style={{ borderRadius: 'var(--styopify-radius)' }}>
               <h2 className="font-display text-sm font-bold">General Behavior</h2>
               <ToggleSwitch
                 id="set-resume-startup"
@@ -1654,7 +1789,7 @@ export function SettingsPage({
           {activeTab === 'privacy' && (
             <section
               data-setting-card="privacy"
-              className="p-5 bg-[#1c1c1e] border border-white/10 space-y-4"
+              className="p-5 space-y-4"
               style={{ borderRadius: 'var(--styopify-radius)' }}
             >
               <h2 className="font-display text-sm font-bold">Privacy Controls</h2>
@@ -1671,7 +1806,7 @@ export function SettingsPage({
                   checked={settings.pauseHistoryRecording}
                   onChange={(val) => void onSaveSettings({ pauseHistoryRecording: val })}
                   label="Pause Local Listening History Recording"
-                  description="Temporarily stops logging play counts and listening duration in SQLite."
+                  description="Temporarily stops saving play counts and listening history."
                 />
               </div>
               <p className="text-xs text-[var(--styopify-text-muted)] pt-2 border-t border-white/10">
@@ -1684,7 +1819,7 @@ export function SettingsPage({
           {activeTab === 'backup' && (
             <section
               data-setting-card="backup"
-              className="p-5 bg-[#1c1c1e] border border-white/10 space-y-4"
+              className="p-5 space-y-4"
               style={{ borderRadius: 'var(--styopify-radius)' }}
             >
               <div className="flex items-start justify-between gap-4">
@@ -1725,7 +1860,7 @@ export function SettingsPage({
                 <button
                   type="button"
                   onClick={() => restoreInputRef.current?.click()}
-                  className="px-4 py-2 text-xs font-medium bg-[#0d0d0e] border border-white/15 flex items-center gap-1.5"
+                  className="px-4 py-2 text-xs font-medium bg-[var(--styopify-surface-elevated)] border border-[var(--styopify-border)] flex items-center gap-1.5"
                   style={{ borderRadius: 'var(--styopify-radius-sm)' }}
                 >
                   <Upload size={14} /> Inspect Backup to Restore
@@ -1736,7 +1871,7 @@ export function SettingsPage({
 
               {backupPreview && (
                 <div
-                  className="p-4 bg-[#0d0d0e] border border-white/15 space-y-3"
+                  className="p-4 bg-[var(--styopify-surface-elevated)] border border-[var(--styopify-border)] space-y-3"
                   style={{ borderRadius: 'var(--styopify-radius-sm)' }}
                 >
                   <div className="text-xs font-semibold">
@@ -1762,7 +1897,7 @@ export function SettingsPage({
                     <button
                       type="button"
                       onClick={() => void handleApplyRestore('settings-only')}
-                      className="px-3.5 py-1.5 text-xs font-medium bg-[#1c1c1e] border border-white/15"
+                      className="px-3.5 py-1.5 text-xs font-medium bg-[var(--styopify-surface)] border border-[var(--styopify-border)]"
                       style={{ borderRadius: 'var(--styopify-radius-sm)' }}
                     >
                       Restore Settings Only
@@ -1795,8 +1930,13 @@ export function SettingsPage({
                     <div className="flex items-center gap-2.5 flex-wrap">
                       <h2 className="font-display text-lg font-bold text-[var(--styopify-text)]">Styopify</h2>
                       <span className="font-mono-tabular text-[11px] px-2 py-0.5 rounded bg-[var(--styopify-surface-elevated)] border border-[var(--styopify-border)] text-[var(--styopify-text-muted)]">
-                        v1.2.1
+                        v{updaterState?.currentVersion || platformInfo?.version || '1.2.1'}
                       </span>
+                      {updaterState && (
+                        <span className="text-[11px] px-2 py-0.5 rounded bg-[var(--styopify-surface-elevated)] border border-[var(--styopify-border)] text-[var(--styopify-text-muted)]">
+                          {describePackageFormatLabel(updaterState.packageFormat)}
+                        </span>
+                      )}
                     </div>
                     <p className="text-[var(--styopify-text-muted)] mt-1 max-w-xl">
                       Local-first desktop music player with lossless library indexing, Smart Shuffle, Auto Radio, word-synced &amp; floating lyrics, Audio Lab DSP, and Discord Rich Presence.
@@ -1804,7 +1944,7 @@ export function SettingsPage({
                   </div>
                 </div>
                 <a
-                  href="https://github.com/StylixXD/styopify-desktop"
+                  href="https://github.com/StylixXD/Styopify-Desktop"
                   target="_blank"
                   rel="noreferrer"
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold border border-[var(--styopify-border)] bg-[var(--styopify-surface-elevated)] hover:border-[var(--styopify-accent)] transition-colors shrink-0"
@@ -1812,6 +1952,119 @@ export function SettingsPage({
                 >
                   Official Repository <ExternalLink size={12} />
                 </a>
+              </div>
+
+              {/* Software Updates & Release Channel */}
+              <div
+                className="p-4 bg-[var(--styopify-surface-elevated)] border border-[var(--styopify-border)] space-y-3"
+                style={{ borderRadius: 'var(--styopify-radius-sm)' }}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="font-semibold text-[var(--styopify-text)]">Software Updates</div>
+                    <div className="text-[11px] text-[var(--styopify-text-muted)] mt-0.5">
+                      {updaterState?.statusMessage ||
+                        'Checks GitHub Releases (StylixXD/Styopify-Desktop). Updates never install without your confirmation.'}
+                    </div>
+                    {updaterState?.lastCheckedAt && (
+                      <div className="text-[10px] text-[var(--styopify-text-muted)] mt-0.5">
+                        Last checked: {new Date(updaterState.lastCheckedAt).toLocaleString()}
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={updaterState?.phase === 'checking' || updaterState?.phase === 'downloading'}
+                      onClick={() => void onCheckForUpdates?.()}
+                      className="px-3 py-1.5 text-xs font-semibold border border-[var(--styopify-border)] bg-[var(--styopify-surface)] hover:border-[var(--styopify-accent)] disabled:opacity-50"
+                      style={{ borderRadius: 'var(--styopify-radius-sm)' }}
+                    >
+                      {updaterState?.phase === 'checking' ? 'Checking...' : 'Check for Updates'}
+                    </button>
+                    {updaterState?.phase === 'available' && (
+                      <button
+                        type="button"
+                        onClick={() => void onDownloadUpdate?.()}
+                        className="px-3 py-1.5 text-xs font-semibold"
+                        style={{
+                          borderRadius: 'var(--styopify-radius-sm)',
+                          backgroundColor: accentColor,
+                          color: 'var(--styopify-accent-ink)',
+                        }}
+                      >
+                        Update Now (v{updaterState.availableVersion})
+                      </button>
+                    )}
+                    {updaterState?.phase === 'downloaded' && (
+                      <button
+                        type="button"
+                        onClick={() => void onInstallUpdate?.()}
+                        className="px-3 py-1.5 text-xs font-semibold"
+                        style={{
+                          borderRadius: 'var(--styopify-radius-sm)',
+                          backgroundColor: accentColor,
+                          color: 'var(--styopify-accent-ink)',
+                        }}
+                      >
+                        Restart &amp; Install
+                      </button>
+                    )}
+                    {updaterState?.phase === 'manual-available' && (
+                      <button
+                        type="button"
+                        onClick={() => void onOpenReleasesPage?.(updaterState.releaseUrl)}
+                        className="px-3 py-1.5 text-xs font-semibold inline-flex items-center gap-1"
+                        style={{
+                          borderRadius: 'var(--styopify-radius-sm)',
+                          backgroundColor: accentColor,
+                          color: 'var(--styopify-accent-ink)',
+                        }}
+                      >
+                        Open Releases Page <ExternalLink size={11} />
+                      </button>
+                    )}
+                    {updaterState?.releaseNotes && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenReleaseNotes?.()}
+                        className="px-2.5 py-1.5 text-xs border border-[var(--styopify-border)] bg-[var(--styopify-surface)]"
+                        style={{ borderRadius: 'var(--styopify-radius-sm)' }}
+                      >
+                        Release Notes
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {updaterState?.phase === 'downloading' && (
+                  <div className="space-y-1">
+                    <div className="h-1.5 w-full rounded-full bg-white/10 overflow-hidden">
+                      <div
+                        className="h-full rounded-full transition-all duration-200"
+                        style={{
+                          width: `${Math.max(0, Math.min(100, updaterState.downloadProgress))}%`,
+                          backgroundColor: accentColor,
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {updaterState?.errorMessage && (
+                  <div className="text-[11px] text-amber-300">{updaterState.errorMessage}</div>
+                )}
+
+                <div className="pt-2 border-t border-[var(--styopify-border)]">
+                  <ToggleSwitch
+                    id="auto-check-updates-toggle"
+                    size="sm"
+                    checked={settings.autoCheckUpdates !== false}
+                    onChange={(v) => void onSaveSettings({ autoCheckUpdates: v })}
+                    label="Check for updates on launch"
+                    description="Downloads never start automatically. Package formats outside Windows Installer and Linux AppImage link directly to GitHub Releases."
+                  />
+                </div>
               </div>
 
               {/* Developer Social Profiles (Vector SVG Brand Icons) */}

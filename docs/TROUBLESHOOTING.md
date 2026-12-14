@@ -16,7 +16,7 @@ STYOPIFY_DISABLE_SANDBOX=1 styopify
 For an AppImage:
 
 ```bash
-STYOPIFY_DISABLE_SANDBOX=1 ./Styopify-1.2.1-linux-x64.AppImage
+STYOPIFY_DISABLE_SANDBOX=1 ./Styopify-1.0.0-linux-x64.AppImage
 ```
 
 This disables Chromium's sandbox. Prefer fixing the distribution policy if you
@@ -27,7 +27,7 @@ can. See [SECURITY.md](../SECURITY.md).
 If FUSE 2 is missing:
 
 ```bash
-./Styopify-1.2.1-linux-x64.AppImage --appimage-extract-and-run
+./Styopify-1.0.0-linux-x64.AppImage --appimage-extract-and-run
 ```
 
 Or install the `.deb`, `.rpm` or use the `.tar.gz`.
@@ -50,14 +50,13 @@ server fails to start, the window cannot load.
 1. Close the app.
 2. Inspect `startup.log` in the Electron `userData` directory:
    - Linux: typically `~/.config/Styopify/startup.log`
-   - Windows: typically `%APPDATA%\Styopify\startup.log`
 3. Check for a port conflict, a missing `dist-server/server.mjs`, or a database
    permission error.
 4. Rebuild from source with `npm run build:desktop` if you are running a
    development build.
 
 The packaged app expects `dist/` and `dist-server/` to be present next to the
-Electron resources. A partially copied portable ZIP can cause this.
+Electron resources. A partially extracted tarball can cause this.
 
 ## No audio
 
@@ -121,7 +120,6 @@ directly from your machine to the provider.
 - Make sure the Discord desktop client (not browser) is running.
 - The app uses a bundled public Discord Application ID (`1577913808691662990`) over local IPC — no bot token or manual client ID setup is required.
 - On Linux, Styopify probes `XDG_RUNTIME_DIR`, `/run/user/$UID`, `TMPDIR`, Flatpak (`com.discordapp.Discord`, `dev.vencord.Vesktop`), and Snap (`snap.discord`, `snap.vesktop`) IPC paths.
-- On Windows, Styopify probes `discord-ipc-0..9` named pipes (`\\?\pipe\` and `\\.\pipe\`).
 - Open **Integrations** (or **Settings → Discord**) and click **Check IPC** to verify the live handshake status and view any error details.
 
 ## Scrobbling does not work
@@ -161,9 +159,10 @@ variables and `.mochy-vault.key` for compatibility. If data is not found:
 - Do not run old and new builds against the same database at the same time.
 - Back up the old data directory before experimenting.
 
-## Windows SmartScreen warning
+## Unsigned package warning
 
-The 1.2.1 Windows packages are unsigned, so Windows SmartScreen may show a warning on first launch. Verify the SHA-256 checksum from `SHA256SUMS.txt` before running the installer. See [INSTALLATION.md](INSTALLATION.md).
+Linux packages are unsigned. Verify the SHA-256 checksum from `SHA256SUMS.txt`
+before installing. See [INSTALLATION.md](INSTALLATION.md).
 
 ## The app uses too much CPU or memory
 

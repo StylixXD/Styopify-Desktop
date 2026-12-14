@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { parseFile } from 'music-metadata';
+import { SUPPORTED_AUDIO_EXTENSIONS } from '../core/dropImportLogic';
 import { isPathConfined } from '../core/securityLogic';
 import { extractSourceIdentities, type SourceIdentity } from '../core/trackIdentityLogic';
 import {
@@ -14,18 +15,7 @@ import {
   recordTrackSourceIdentities,
 } from './db';
 
-export const SUPPORTED_EXTENSIONS = new Set([
-  '.flac',
-  '.wav',
-  '.mp3',
-  '.ogg',
-  '.opus',
-  '.m4a',
-  '.aac',
-  '.aiff',
-  '.aif',
-  '.alac',
-]);
+export const SUPPORTED_EXTENSIONS = new Set<string>(SUPPORTED_AUDIO_EXTENSIONS);
 
 export const MIME_BY_EXT: Record<string, string> = {
   '.flac': 'audio/flac',
@@ -35,6 +25,7 @@ export const MIME_BY_EXT: Record<string, string> = {
   '.opus': 'audio/opus',
   '.m4a': 'audio/mp4',
   '.aac': 'audio/aac',
+  '.webm': 'audio/webm',
   '.aiff': 'audio/aiff',
   '.aif': 'audio/aiff',
   '.alac': 'audio/mp4',
@@ -50,11 +41,14 @@ function pickAccentForString(input: string): string {
   return PALETTE[hash % PALETTE.length];
 }
 
-function hashFileSha256(filePath: string): string {
-  const hash = crypto.createHash('sha256');
-  const buf = fs.readFileSync(filePath);
-  hash.update(buf);
-  return hash.digest('hex');
+function hashFileSha256(filePath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('end', () => resolve(hash.digest('hex')));
+    stream.on('error', reject);
+  });
 }
 
 export interface ScanProgressState {
@@ -81,6 +75,7 @@ export const scanState: ScanProgressState = {
 
 let cancelRequested = false;
 const activeWatchers = new Map<string, fs.FSWatcher>();
+const activeWatcherTimers = new Set<NodeJS.Timeout>();
 
 export function cancelActiveScan(): void {
   cancelRequested = true;
@@ -243,7 +238,7 @@ export async function indexAudioFile(
   }
 
   const storedPath = inEffectiveRoot ? path.relative(effectiveLibraryRoot, resolved) : resolved;
-  const contentHash = hashFileSha256(resolved);
+  const contentHash = await hashFileSha256(resolved);
 
   const existingByPath = targetDb
     .prepare('SELECT id, file_size, missing, content_hash FROM tracks WHERE file_path = ?')
@@ -615,8 +610,9 @@ export async function scanLocalLibrary(targetDb: DatabaseSync = getDb()): Promis
     if (!fs.existsSync(root)) continue;
     for (const file of collectAudioFilesRecursive(root)) {
       const abs = path.resolve(file);
-      if (!seen.has(abs)) {
-        seen.add(abs);
+      const dedupKey = process.platform === 'win32' ? abs.toLowerCase() : abs;
+      if (!seen.has(dedupKey)) {
+        seen.add(dedupKey);
         allFiles.push(abs);
       }
     }
@@ -638,7 +634,7 @@ export async function scanLocalLibrary(targetDb: DatabaseSync = getDb()): Promis
       const storedPath = isPathConfined(LIBRARY_ROOT, file, path.sep)
         ? path.relative(LIBRARY_ROOT, file)
         : path.resolve(file);
-      discoveredPaths.add(storedPath);
+      discoveredPaths.add(process.platform === 'win32' ? storedPath.toLowerCase() : storedPath);
       try {
         const res = await indexAudioFile(file, undefined, targetDb);
         if (res.status === 'added') scanState.addedCount++;
@@ -657,7 +653,8 @@ export async function scanLocalLibrary(targetDb: DatabaseSync = getDb()): Promis
       for (const row of dbTracks) {
         const abs = resolveAuthorizedTrackFilePath(row.file_path, targetDb);
         const exists = Boolean(abs && fs.existsSync(abs));
-        if (!discoveredPaths.has(row.file_path) && !exists) {
+        const lookupPath = process.platform === 'win32' ? row.file_path.toLowerCase() : row.file_path;
+        if (!discoveredPaths.has(lookupPath) && !exists) {
           targetDb.prepare('UPDATE tracks SET missing = 1 WHERE id = ?').run(row.id);
           scanState.missingCount++;
         }
@@ -673,6 +670,10 @@ export async function scanLocalLibrary(targetDb: DatabaseSync = getDb()): Promis
 }
 
 export function stopAllFolderWatchers(): void {
+  for (const timer of activeWatcherTimers) {
+    clearTimeout(timer);
+  }
+  activeWatcherTimers.clear();
   for (const watcher of activeWatchers.values()) {
     try {
       watcher.close();
@@ -699,10 +700,15 @@ export function syncFolderWatchers(targetDb: DatabaseSync = getDb()): void {
     try {
       let debounceTimer: NodeJS.Timeout | null = null;
       const watcher = fs.watch(absDir, { recursive: false }, () => {
-        if (debounceTimer) clearTimeout(debounceTimer);
+        if (debounceTimer) {
+          clearTimeout(debounceTimer);
+          activeWatcherTimers.delete(debounceTimer);
+        }
         debounceTimer = setTimeout(() => {
+          if (debounceTimer) activeWatcherTimers.delete(debounceTimer);
           void scanLocalLibrary(targetDb);
         }, 700);
+        activeWatcherTimers.add(debounceTimer);
       });
       watcher.on('error', () => {
         // Ignore OS watch errors gracefully

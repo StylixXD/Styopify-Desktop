@@ -359,14 +359,14 @@ export function scoreTitleArtistMatch(
       )
       .replace(/\s*(?:feat\.?|ft\.?|featuring)\s+.*$/i, ' ')
       .replace(/\s*-\s*(?:from\s+.*|remaster(?:ed)?.*|radio\s*edit.*|single\s*version.*)$/i, ' ')
-      .replace(/[^a-z0-9\s]/g, ' ')
+      .replace(/[^\p{L}\p{N}\s]/gu, ' ')
       .replace(/\s+/g, ' ')
       .trim();
 
   const rawNorm = (s: string) =>
     stripDiacritics(s)
       .toLowerCase()
-      .replace(/[^a-z0-9\s]/g, ' ')
+      .replace(/[^\p{L}\p{N}\s]/gu, ' ')
       .replace(/\s+/g, ' ')
       .trim();
 
@@ -414,29 +414,51 @@ export function scoreTitleArtistMatch(
     const primaryArtists = stripDiacritics(targetArtist)
       .toLowerCase()
       .split(/,|&|\b(?:feat\.?|ft\.?|featuring|x)\b|\//i)
-      .map((a) => a.replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim())
+      .map((a) => a.replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim())
       .filter((a) => a.length >= 2);
     const firstArtist = primaryArtists[0] || tArtistRaw;
 
     if (cArtistRaw === tArtistRaw || primaryArtists.some((a) => cArtistRaw === a)) {
       artistScore = 40;
     } else if (
-      firstArtist.length >= 3 &&
-      (cArtistRaw.includes(firstArtist) ||
-        (cArtistRaw.length >= Math.max(4, Math.ceil(firstArtist.length * 0.6)) &&
-          firstArtist.includes(cArtistRaw)) ||
-        cTitleRaw.includes(firstArtist))
+      primaryArtists.some(
+        (pa) =>
+          pa.length >= 3 &&
+          (cArtistRaw.includes(pa) ||
+            (cArtistRaw.length >= Math.max(4, Math.ceil(pa.length * 0.6)) &&
+              pa.includes(cArtistRaw)) ||
+            cTitleRaw.includes(pa))
+      )
     ) {
-      artistScore = 36;
+      // Reward exact co-credited artist/composer matches without allowing short substring collisions
+      artistScore =
+        firstArtist.length >= 3 &&
+        (cArtistRaw.includes(firstArtist) ||
+          (cArtistRaw.length >= Math.max(4, Math.ceil(firstArtist.length * 0.6)) &&
+            firstArtist.includes(cArtistRaw)) ||
+          cTitleRaw.includes(firstArtist))
+          ? 36
+          : 30;
     } else {
-      const aTokens = firstArtist.split(' ').filter((w) => w.length > 2);
-      const cArtistWords = new Set(`${cArtistRaw} ${cTitleRaw}`.split(' ').filter(Boolean));
-      const hits = aTokens.filter((w) => cArtistWords.has(w)).length;
-      if (aTokens.length > 0 && hits > 0) {
-        artistScore = Math.round((hits / aTokens.length) * 30);
+      const candidateArtists = cArtistRaw
+        .split(/,|&|\b(?:feat\.?|ft\.?|featuring|x)\b|\//i)
+        .map((a) => a.trim())
+        .filter((a) => a.length >= 3);
+      const exactTokenCoMatch = primaryArtists.some((pa) =>
+        candidateArtists.some((ca) => ca === pa)
+      );
+      if (exactTokenCoMatch) {
+        artistScore = 34;
       } else {
-        // Strong penalty when a known artist completely mismatches so same-titled songs never play the wrong artist
-        artistScore = -36;
+        const aTokens = firstArtist.split(' ').filter((w) => w.length > 2);
+        const cArtistWords = new Set(`${cArtistRaw} ${cTitleRaw}`.split(' ').filter(Boolean));
+        const hits = aTokens.filter((w) => cArtistWords.has(w)).length;
+        if (aTokens.length > 0 && hits > 0) {
+          artistScore = Math.round((hits / aTokens.length) * 30);
+        } else {
+          // Strong penalty when a known artist completely mismatches so same-titled songs never play the wrong artist
+          artistScore = -36;
+        }
       }
     }
   }

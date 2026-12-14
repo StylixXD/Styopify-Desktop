@@ -57,6 +57,7 @@ export type PlaybackTransitionReason =
   | 'stream-refresh'
   | 'retry'
   | 'crossfade'
+  | 'auto-advance'
   | 'media-control'
   | 'metadata-update'
   | 'lyrics-update'
@@ -72,7 +73,8 @@ export type PlayerStyle =
   | 'timeline'
   | 'lyrics'
   | 'bedside'
-  | 'video';
+  | 'video'
+  | 'wave';
 
 export type RepeatMode = 'off' | 'all' | 'one';
 export type SpatialMode = 'off' | '3d' | '8d';
@@ -80,6 +82,7 @@ export type FontFamilyOption = 'bricolage' | 'jakarta' | 'outfit' | 'system';
 
 export type NavPage =
   | 'home'
+  | 'podcasts'
   | 'search'
   | 'downloads'
   | 'songs'
@@ -124,8 +127,12 @@ export interface Track {
   providerId?: string;
   externalId?: string;
   backupVideoIds?: string[];
+  encryptedMediaUrl?: string;
   isrc?: string;
   versionKind?: RecordingVersionKind;
+  isPodcast?: boolean;
+  podcastShowId?: string;
+  podcastEpisodeId?: string;
 }
 
 export type StreamBitrateOption = 320 | 246 | 'original';
@@ -178,16 +185,68 @@ export interface DownloadJob {
   provider?: string;
 }
 
+export type UpdaterPhase =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'up-to-date'
+  | 'downloading'
+  | 'downloaded'
+  | 'manual-available'
+  | 'error';
+
+export type PackageFormat =
+  | 'nsis'
+  | 'zip'
+  | 'appimage'
+  | 'deb'
+  | 'rpm'
+  | 'tar.gz'
+  | 'dev'
+  | 'unknown';
+
+export interface AutoUpdateState {
+  phase: UpdaterPhase;
+  currentVersion: string;
+  availableVersion: string | null;
+  releaseDate: string | null;
+  releaseName: string | null;
+  releaseNotes: string;
+  releaseUrl: string;
+  downloadProgress: number;
+  bytesPerSecond: number;
+  transferredBytes: number;
+  totalBytes: number;
+  packageFormat: PackageFormat;
+  supportsAutoUpdate: boolean;
+  statusMessage: string;
+  lastCheckedAt: string | null;
+  errorMessage: string | null;
+}
+
+export type DiscordActivityType = 'listening' | 'playing' | 'watching' | 'competing';
+export type DiscordLargeImageMode = 'artwork' | 'app-logo' | 'asset-key' | 'custom-url' | 'off';
+export type DiscordSmallImageMode = 'playback-status' | 'app-logo' | 'asset-key' | 'custom-url' | 'off';
+
+export interface DiscordPresencePreset {
+  id: string;
+  name: string;
+  isBuiltin?: boolean;
+  config: Partial<DiscordPresenceConfig>;
+}
+
 export interface DiscordPresenceConfig {
-  activityType: 'listening' | 'playing';
+  activityType: DiscordActivityType;
   activityName: string;
   detailsTemplate: string;
   stateTemplate: string;
   showTrackTitle: boolean;
   showArtist: boolean;
   showAlbum: boolean;
-  largeImageMode: 'artwork' | 'app-logo' | 'off';
-  smallImageMode: 'playback-status' | 'app-logo' | 'off';
+  largeImageMode: DiscordLargeImageMode;
+  smallImageMode: DiscordSmallImageMode;
+  largeImageKeyOrUrl?: string;
+  smallImageKeyOrUrl?: string;
   largeImageText: string;
   smallImageText: string;
   showTimestamps: boolean;
@@ -199,8 +258,11 @@ export interface DiscordPresenceConfig {
   button2Url: string;
   clearOnPause: boolean;
   clearOnStop: boolean;
+  hideLocalPaths?: boolean;
+  privacyMode?: boolean;
   updateIntervalSec: number;
   clientId: string;
+  activePresetId?: string;
 }
 
 export const DEFAULT_DISCORD_CONFIG: DiscordPresenceConfig = {
@@ -213,19 +275,24 @@ export const DEFAULT_DISCORD_CONFIG: DiscordPresenceConfig = {
   showAlbum: true,
   largeImageMode: 'artwork',
   smallImageMode: 'playback-status',
+  largeImageKeyOrUrl: '',
+  smallImageKeyOrUrl: '',
   largeImageText: '{album}',
   smallImageText: 'Playing on Styopify',
   showTimestamps: true,
   showRemainingTime: true,
   showButtons: true,
   button1Label: 'Listen on Styopify',
-  button1Url: 'https://github.com/StylixXD/styopify-desktop',
+  button1Url: 'https://github.com/StylixXD/Styopify-Desktop',
   button2Label: '',
   button2Url: '',
   clearOnPause: false,
   clearOnStop: true,
+  hideLocalPaths: true,
+  privacyMode: false,
   updateIntervalSec: 15,
   clientId: '',
+  activePresetId: 'music-rich',
 };
 
 export interface RichPresenceState {
@@ -245,7 +312,7 @@ export interface RichPresenceState {
   ipcError?: string | null;
   ipcErrorCode?: string | null;
   clientIdConfigured?: boolean;
-  activityType?: 'listening' | 'playing';
+  activityType?: DiscordActivityType;
   activityName?: string;
   details?: string;
   stateText?: string;
@@ -261,6 +328,8 @@ export interface YouTubeCookiesStatus {
   configured: boolean;
   cookieCount: number;
   hasSapisid: boolean;
+  expiredCount?: number;
+  earliestExpiryIso?: string | null;
   updatedAt: string | null;
 }
 
@@ -388,10 +457,80 @@ export interface ListeningEvent {
   title?: string;
   artist?: string;
   album?: string;
+  genre?: string;
   artworkUrl?: string;
   playedAt: string;
   listenedSec: number;
+  durationSec?: number;
   completed: boolean;
+  status?: 'started' | 'meaningful' | 'completed' | 'skipped';
+  estimated?: boolean;
+  sessionId?: string;
+}
+
+export interface PodcastShow {
+  id: string;
+  feedUrl: string;
+  title: string;
+  author: string;
+  description: string;
+  artworkUrl: string;
+  websiteUrl: string;
+  language: string;
+  categories: string[];
+  explicit: boolean;
+  etag: string;
+  lastModified: string;
+  lastFetchedAt: string | null;
+  followed: boolean;
+  followedAt: string | null;
+  episodeCount: number;
+  downloadedCount: number;
+  inProgressCount: number;
+}
+
+export interface PodcastEpisode {
+  id: string;
+  showId: string;
+  showTitle: string;
+  showAuthor: string;
+  showArtworkUrl: string;
+  guid: string;
+  title: string;
+  description: string;
+  publishedAt: string;
+  publishedMs: number;
+  durationSec: number;
+  audioUrl: string;
+  localAudioUrl: string;
+  mimeType: string;
+  fileSizeBytes: number;
+  artworkUrl: string;
+  episodeNumber: number | null;
+  seasonNumber: number | null;
+  explicit: boolean;
+  resumePosSec: number;
+  completed: boolean;
+  downloaded: boolean;
+  downloadStatus: 'none' | 'queued' | 'downloading' | 'completed' | 'failed';
+  downloadProgressPct: number;
+  downloadError: string | null;
+  localFilePath: string;
+}
+
+export interface PodcastSearchItem {
+  id: string;
+  collectionId?: number;
+  title: string;
+  author: string;
+  description: string;
+  artworkUrl: string;
+  feedUrl: string;
+  genres: string[];
+  episodeCount: number | null;
+  country?: string;
+  provider: 'itunes' | 'rss' | 'ytmusic';
+  browseId?: string;
 }
 
 export interface AudioPreset {
@@ -478,6 +617,21 @@ export interface AppSettings {
   fontFamily: FontFamilyOption;
   sidebarCompact: boolean;
   showWaveformInBar: boolean;
+  // Player bar layout & visibility (Settings → Player Bar)
+  playerBarShowArtwork?: boolean;
+  playerBarShowLike?: boolean;
+  playerBarShowShuffle?: boolean;
+  playerBarShowRepeat?: boolean;
+  playerBarShowQueue?: boolean;
+  playerBarShowStudio?: boolean;
+  playerBarShowVisualizer?: boolean;
+  playerBarShowVolume?: boolean;
+  playerBarShowTime?: boolean;
+  playerBarShowQuality?: boolean;
+  playerBarProgressStyle?: 'line' | 'wave';
+  playerBarDensity?: 'compact' | 'comfortable' | 'spacious';
+  playerBarCentered?: boolean;
+  playerBarAutoHide?: boolean;
   gaplessPlayback: boolean;
   transitionMode: TransitionMode;
   resumeOnStartup: boolean;
@@ -553,6 +707,9 @@ export interface AppSettings {
   floatingLyricsY?: number;
   discordPresenceEnabled: boolean;
   discordConfig?: DiscordPresenceConfig;
+  discordCustomPresets?: DiscordPresencePreset[];
+  autoCheckUpdates?: boolean;
+  deferredUpdateVersion?: string;
   lastActivePage?: NavPage;
 }
 
@@ -585,6 +742,11 @@ export interface ListeningStats {
     artist: string;
     plays: number;
     listenedSec: number;
+  }>;
+  dailyActivity?: Array<{
+    date: string;
+    listenedSec: number;
+    plays: number;
   }>;
   recentEvents: ListeningEvent[];
 }
@@ -645,6 +807,7 @@ export const DEFAULT_LYRICS_PROVIDER_ORDER: string[] = [
   'QQ Music',
   'KuGou',
   'Deezer',
+  'LastWave',
   'YouTube Lyrics',
   'YouTube Captions',
 ];
@@ -672,6 +835,20 @@ export const DEFAULT_SETTINGS: AppSettings = {
   fontFamily: 'bricolage',
   sidebarCompact: false,
   showWaveformInBar: true,
+  playerBarShowArtwork: true,
+  playerBarShowLike: true,
+  playerBarShowShuffle: true,
+  playerBarShowRepeat: true,
+  playerBarShowQueue: true,
+  playerBarShowStudio: true,
+  playerBarShowVisualizer: true,
+  playerBarShowVolume: true,
+  playerBarShowTime: true,
+  playerBarShowQuality: true,
+  playerBarProgressStyle: 'wave',
+  playerBarDensity: 'comfortable',
+  playerBarCentered: false,
+  playerBarAutoHide: false,
   gaplessPlayback: true,
   transitionMode: 'crossfade',
   resumeOnStartup: true,
@@ -689,7 +866,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   persistentShuffleAcrossQueues: true,
   pauseOnMute: false,
   skipSilence: false,
-  dontSkipOnFailure: false,
+  dontSkipOnFailure: true,
   streamFailureTimeoutSec: 12,
   transportFadeEnabled: true,
   keepPlayingWhenClosed: true,
@@ -741,5 +918,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   floatingLyricsClickThrough: false,
   discordPresenceEnabled: true,
   discordConfig: DEFAULT_DISCORD_CONFIG,
+  discordCustomPresets: [],
+  autoCheckUpdates: true,
+  deferredUpdateVersion: '',
   lastActivePage: 'home',
 };

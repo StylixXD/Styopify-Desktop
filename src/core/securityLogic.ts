@@ -36,6 +36,7 @@ export const UPSTREAM_PROVIDER_HOSTS: readonly string[] = [
   'lrc.red',
   'mobileservice.kugou.com',
   'lyrics.kugou.com',
+  'clashgram.org',
   'music.163.com',
   'u.y.qq.com',
   'api.deezer.com',
@@ -80,10 +81,31 @@ export const MEDIA_STREAM_HOSTS: readonly string[] = [
   'sndcdn.com',
 ] as const;
 
+export const ARTWORK_CDN_HOSTS: readonly string[] = [
+  'googleusercontent.com',
+  'ytimg.com',
+  'ggpht.com',
+  'saavncdn.com',
+  'scdn.co',
+  'spotifycdn.com',
+  'mzstatic.com',
+  'sndcdn.com',
+  'resources.tidal.com',
+  'tidal.com',
+  'dzcdn.net',
+  'genius.com',
+  'coverartarchive.org',
+  'archive.org',
+  'wikimedia.org',
+] as const;
+
 export function isPathConfined(baseDir: string, resolvedTarget: string, sep: string = '/'): boolean {
   const normBase = baseDir.endsWith(sep) ? baseDir.slice(0, -1) : baseDir;
-  if (resolvedTarget === normBase) return true;
-  return resolvedTarget.startsWith(normBase + sep);
+  const isWin = sep === '\\' || /^[a-zA-Z]:/.test(normBase) || normBase.startsWith('\\\\');
+  const cmpBase = isWin ? normBase.toLowerCase() : normBase;
+  const cmpTarget = isWin ? resolvedTarget.toLowerCase() : resolvedTarget;
+  if (cmpTarget === cmpBase) return true;
+  return cmpTarget.startsWith(cmpBase + sep);
 }
 
 export function isPrivateOrLoopbackHost(hostname: string): boolean {

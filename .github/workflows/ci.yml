@@ -16,9 +16,13 @@ concurrency:
 
 jobs:
   verify:
-    name: Verify (Linux)
-    runs-on: ubuntu-latest
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -42,6 +46,7 @@ jobs:
         run: npm run build:desktop
 
       - name: Upload build output
+        if: matrix.os == 'ubuntu-latest'
         uses: actions/upload-artifact@v7
         with:
           name: build-output

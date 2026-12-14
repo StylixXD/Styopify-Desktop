@@ -1,11 +1,12 @@
 # Known Limitations
 
-Current platform, security, and feature constraints in Styopify 1.2.1:
+Current platform, security, and feature constraints in Styopify 1.0.0:
 
 ## Platform and packaging
 
-- **Windows & RPM runtime testing pending.** Windows `.exe` / `.zip` builds and CI-built `.rpm` packages have not yet been runtime-verified on physical Windows or Fedora/RHEL hosts.
-- **No code signing or notarisation.** Windows SmartScreen and some Linux package managers may warn about unsigned artifacts. macOS is not a supported target in this release.
+- **Linux x64 only.** This release ships `.deb`, `.rpm`, `.AppImage`, and `.tar.gz` packages for x64 Linux. ARM64 and other desktop platforms are not part of this release.
+- **RPM runtime testing pending.** The `.deb` and `.AppImage` builds are smoke-tested on Ubuntu-family systems; the CI-built `.rpm` package has not yet been runtime-verified on a physical Fedora/RHEL host.
+- **No code signing.** Some Linux package managers and desktop environments may warn about unsigned artifacts. Verify `SHA256SUMS.txt` before installing.
 - **AppImage may need FUSE.** On systems without FUSE 2, run the AppImage with
   `--appimage-extract-and-run` or use the `.deb`, `.rpm` or `.tar.gz` package.
 - **Builds are not bit-for-bit reproducible.** Dependency versions are locked,

@@ -197,7 +197,7 @@ export function GlobalDropOverlay({
       className="fixed inset-0 z-[70] flex items-center justify-center p-6 bg-black/75 styopify-glass animate-[styopifyPageFade_140ms_ease-out]"
     >
       <div
-        className="w-full max-w-lg styopify-card p-8 text-center space-y-5 border-2 border-dashed shadow-2xl"
+        className="w-full max-w-lg styopify-card-float p-8 text-center space-y-5 border-2 border-dashed shadow-2xl"
         style={{
           borderColor: accentColor,
           backgroundColor: 'var(--styopify-surface)',
@@ -223,7 +223,7 @@ export function GlobalDropOverlay({
           </h2>
           <p className="text-sm text-[var(--styopify-text-muted)] leading-relaxed">
             {importing
-              ? importingLabel || 'Extracting tags, artwork, and indexing into SQLite...'
+              ? importingLabel || 'Scanning tags, artwork, and adding tracks to your library...'
               : 'Release anywhere on the window to recursively scan folders and index tracks immediately.'}
           </p>
         </div>

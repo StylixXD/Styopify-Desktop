@@ -197,3 +197,84 @@ export function dockPillToEdge(
       : Math.max(workArea.x + margin, workArea.x + workArea.width - pillSize.width - margin);
   return { x: dockedX, y: clamped.y, dockSide: clamped.dockSide };
 }
+
+/**
+ * Resizes the floating bubble while preserving the anchored horizontal edge
+ * so collapsing/expanding on the right monitor edge stays anchored to the avatar.
+ */
+export function computeAnchoredResizeBounds(params: {
+  currentX: number;
+  currentY: number;
+  currentWidth: number;
+  currentHeight: number;
+  nextWidth: number;
+  nextHeight: number;
+  workAreas: RectBounds[];
+  margin?: number;
+}): { x: number; y: number; width: number; height: number; dockSide: 'left' | 'right' } {
+  const margin = params.margin ?? 12;
+  const currentClamped = clampPillPosition(
+    { x: params.currentX, y: params.currentY },
+    { width: params.currentWidth, height: params.currentHeight },
+    params.workAreas,
+    margin
+  );
+  const anchoredX =
+    currentClamped.dockSide === 'right'
+      ? params.currentX + params.currentWidth - params.nextWidth
+      : params.currentX;
+  const clampedNext = clampPillPosition(
+    { x: anchoredX, y: params.currentY },
+    { width: params.nextWidth, height: params.nextHeight },
+    params.workAreas,
+    margin
+  );
+  return {
+    x: clampedNext.x,
+    y: clampedNext.y,
+    width: params.nextWidth,
+    height: params.nextHeight,
+    dockSide: clampedNext.dockSide,
+  };
+}
+
+/**
+ * Docks the floating pill to an explicit monitor edge (`left` or `right`) on the
+ * nearest visible display to its current position.
+ */
+export function dockPillToExplicitEdge(params: {
+  currentX: number;
+  currentY: number;
+  pillSize: { width: number; height: number };
+  side: 'left' | 'right';
+  workAreas: RectBounds[];
+  margin?: number;
+}): { x: number; y: number; dockSide: 'left' | 'right' } {
+  const margin = params.margin ?? 16;
+  const areas =
+    params.workAreas.length > 0 ? params.workAreas : [{ x: 0, y: 0, width: 1280, height: 720 }];
+  const currentClamped = clampPillPosition(
+    { x: params.currentX, y: params.currentY },
+    params.pillSize,
+    areas,
+    margin
+  );
+  const centerX = currentClamped.x + params.pillSize.width / 2;
+  const centerY = currentClamped.y + params.pillSize.height / 2;
+  const target =
+    areas.find(
+      (a) => centerX >= a.x && centerX <= a.x + a.width && centerY >= a.y && centerY <= a.y + a.height
+    ) || areas[0];
+
+  const targetX =
+    params.side === 'left'
+      ? target.x + margin
+      : Math.max(target.x + margin, target.x + target.width - params.pillSize.width - margin);
+  const clampedFinal = clampPillPosition(
+    { x: targetX, y: currentClamped.y },
+    params.pillSize,
+    [target],
+    margin
+  );
+  return { x: clampedFinal.x, y: clampedFinal.y, dockSide: params.side };
+}

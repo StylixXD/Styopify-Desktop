@@ -19,8 +19,8 @@ test('hexToRgba formats valid hex strings and safely falls back on invalid input
   assert.equal(hexToRgba('invalid', 0.25), 'rgba(228, 228, 231, 0.25)');
 });
 
-test('STYOPIFY_PLAYER_STYLES exposes all 9 upstream Mochy player styles', () => {
-  assert.equal(STYOPIFY_PLAYER_STYLES.length, 9);
+test('STYOPIFY_PLAYER_STYLES exposes every Now Playing deck including the Styopify Wave deck', () => {
+  assert.equal(STYOPIFY_PLAYER_STYLES.length, 10);
   const ids = new Set(STYOPIFY_PLAYER_STYLES.map((s) => s.id));
   for (const required of [
     'flagship',
@@ -32,6 +32,7 @@ test('STYOPIFY_PLAYER_STYLES exposes all 9 upstream Mochy player styles', () => 
     'lyrics',
     'bedside',
     'video',
+    'wave',
   ] as const) {
     assert.ok(ids.has(required), `Missing player style: ${required}`);
   }

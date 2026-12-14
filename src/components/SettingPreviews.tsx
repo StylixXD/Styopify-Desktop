@@ -99,7 +99,10 @@ export function LyricsSettingPreview({
   const [step, setStep] = useState(0);
 
   useEffect(() => {
+    const prefersReduced = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+    if (prefersReduced) return;
     const timer = window.setInterval(() => {
+      if (document.hidden) return;
       setStep((s) => (s + 1) % (DEMO_WORDS.length + 2));
     }, 520);
     return () => window.clearInterval(timer);
@@ -161,7 +164,7 @@ export function LyricsSettingPreview({
                       }
                     : passed
                       ? { color: 'var(--styopify-text)' }
-                      : { color: 'var(--styopify-text-muted)', opacity: style === 'fade' ? 0.35 : 0.6 }
+                      : { color: 'var(--styopify-text)', opacity: style === 'fade' ? 0.62 : 0.76 }
                 }
               >
                 {word}
@@ -263,7 +266,7 @@ export function CrossfadeSettingPreview({
 
   return (
     <div
-      className="p-3.5 bg-[#0d0d0e] border border-white/10 space-y-2"
+      className="p-3.5 bg-[var(--styopify-surface-elevated)] border border-[var(--styopify-border)] space-y-2"
       style={{ borderRadius: 'var(--styopify-radius-sm)' }}
     >
       <div className="flex items-center justify-between text-[11px] text-[var(--styopify-text-muted)]">

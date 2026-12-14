@@ -48,14 +48,18 @@ let creatingLyricsWindow = false;
 let ipcRegistered = false;
 let tray = null;
 let serverHandle = null;
+let updaterController = null;
 let isQuitting = false;
 let latestLyricsPayload = null;
+let lastLyricsIgnoreMouse = null;
+let lastLyricsLocked = null;
 let lifecycleState = {
   floatingLyricsEnabled: false,
   floatingLyricsAutoShow: true,
   keepPlayingWhenClosed: true,
   hasActiveTrack: false,
   isPlaying: false,
+  autoCheckUpdates: true,
 };
 const sessionApiToken = crypto.randomBytes(32).toString('hex');
 
@@ -75,23 +79,61 @@ function getPillPosFile() {
   return path.join(app.getPath('userData'), 'floating-pill-pos.json');
 }
 
-function clampToWorkArea(x, y, width, height) {
+function pickTargetDisplay(x, y, width, height) {
   const displays = screen.getAllDisplays();
-  const targetDisplay =
-    displays.find((d) => {
-      const wa = d.workArea;
-      return x >= wa.x - width / 2 && x <= wa.x + wa.width && y >= wa.y - height / 2 && y <= wa.y + wa.height;
-    }) || screen.getPrimaryDisplay();
+  if (!displays || displays.length === 0) {
+    return screen.getPrimaryDisplay();
+  }
+  const centerX = x + width / 2;
+  const centerY = y + height / 2;
 
+  let bestDisplay = displays[0];
+  let bestDist = Infinity;
+  for (const d of displays) {
+    const wa = d.workArea;
+    if (
+      centerX >= wa.x &&
+      centerX <= wa.x + wa.width &&
+      centerY >= wa.y &&
+      centerY <= wa.y + wa.height
+    ) {
+      return d;
+    }
+    const cx = Math.max(wa.x, Math.min(wa.x + wa.width, centerX));
+    const cy = Math.max(wa.y, Math.min(wa.y + wa.height, centerY));
+    const dist = Math.hypot(centerX - cx, centerY - cy);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestDisplay = d;
+    }
+  }
+  return bestDisplay || screen.getPrimaryDisplay();
+}
+
+function clampToWorkArea(x, y, width, height) {
+  const targetDisplay = pickTargetDisplay(x, y, width, height);
   const wa = targetDisplay.workArea;
   const margin = 12;
-  const maxX = Math.max(wa.x + margin, wa.x + wa.width - width - margin);
-  const maxY = Math.max(wa.y + margin, wa.y + wa.height - height - margin);
+  const minX = wa.x + margin;
+  const maxX = Math.max(minX, wa.x + wa.width - width - margin);
+  const minY = wa.y + margin;
+  const maxY = Math.max(minY, wa.y + wa.height - height - margin);
+  const clampedX = Math.round(Math.max(minX, Math.min(maxX, x)));
+  const clampedY = Math.round(Math.max(minY, Math.min(maxY, y)));
   return {
-    x: Math.round(Math.max(wa.x + margin, Math.min(maxX, x))),
-    y: Math.round(Math.max(wa.y + margin, Math.min(maxY, y))),
-    dockSide: x + width / 2 < wa.x + wa.width / 2 ? 'left' : 'right',
+    x: clampedX,
+    y: clampedY,
+    dockSide: clampedX + width / 2 < wa.x + wa.width / 2 ? 'left' : 'right',
   };
+}
+
+function writeSavedPillPosition(pos) {
+  try {
+    fs.mkdirSync(app.getPath('userData'), { recursive: true });
+    fs.writeFileSync(getPillPosFile(), JSON.stringify(pos));
+  } catch {
+    // ignore write failures
+  }
 }
 
 function loadSavedPillPosition(width = DEFAULT_BUBBLE_W, height = DEFAULT_BUBBLE_H) {
@@ -110,14 +152,9 @@ function loadSavedPillPosition(width = DEFAULT_BUBBLE_W, height = DEFAULT_BUBBLE
 
 function savePillPosition(win) {
   if (!win || win.isDestroyed()) return;
-  try {
-    const bounds = win.getBounds();
-    const clamped = clampToWorkArea(bounds.x, bounds.y, bounds.width, bounds.height);
-    fs.mkdirSync(app.getPath('userData'), { recursive: true });
-    fs.writeFileSync(getPillPosFile(), JSON.stringify(clamped));
-  } catch {
-    // ignore write failures
-  }
+  const bounds = win.getBounds();
+  const clamped = clampToWorkArea(bounds.x, bounds.y, bounds.width, bounds.height);
+  writeSavedPillPosition(clamped);
 }
 
 async function bootEmbeddedServer() {
@@ -181,6 +218,10 @@ async function quitAppCleanly() {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.destroy();
     mainWindow = null;
+  }
+  if (tray && !tray.isDestroyed()) {
+    tray.destroy();
+    tray = null;
   }
   if (serverHandle) {
     try {
@@ -276,13 +317,21 @@ function showNativeFloatingLyrics({ focus = false } = {}) {
     if (lyricsWindow && !lyricsWindow.isDestroyed()) {
       const b = lyricsWindow.getBounds();
       const clamped = clampToWorkArea(b.x, b.y, b.width, b.height);
+      if (latestLyricsPayload) {
+        latestLyricsPayload = { ...latestLyricsPayload, dockSide: clamped.dockSide };
+      }
       lyricsWindow.webContents.send('floating-lyrics:dock-update', clamped.dockSide);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('floating-lyrics:dock-update', clamped.dockSide);
+      }
     }
   });
 
   lyricsWindow.on('closed', () => {
     creatingLyricsWindow = false;
     lyricsWindow = null;
+    lastLyricsIgnoreMouse = null;
+    lastLyricsLocked = null;
     notifyFloatingLyricsVisibility(false);
     // If main window is hidden and bubble was closed (not quitting), restore main window so app isn't stranded
     if (!isQuitting && mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
@@ -297,8 +346,13 @@ function hideNativeFloatingLyrics() {
     savePillPosition(lyricsWindow);
     lyricsWindow.hide();
     notifyFloatingLyricsVisibility(false);
-    // Never leave the app unreachable without a tray: if main window is hidden, restore it
-    if (!isQuitting && mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+    // Hiding the Floating Bubble restores the main app window cleanly (whether hidden or minimized)
+    if (
+      !isQuitting &&
+      mainWindow &&
+      !mainWindow.isDestroyed() &&
+      (!mainWindow.isVisible() || mainWindow.isMinimized())
+    ) {
       restoreMainWindow();
     }
   }
@@ -396,6 +450,9 @@ function registerIpcHandlers() {
   ipcMain.on('floating-lyrics:lifecycle', (_e, nextState) => {
     if (nextState && typeof nextState === 'object') {
       lifecycleState = { ...lifecycleState, ...nextState };
+      if (typeof nextState.autoCheckUpdates === 'boolean') {
+        updaterController?.setAutoCheckEnabled(nextState.autoCheckUpdates);
+      }
     }
   });
 
@@ -404,8 +461,30 @@ function registerIpcHandlers() {
       latestLyricsPayload = latestLyricsPayload
         ? { ...latestLyricsPayload, ...payload }
         : payload;
-      if (lyricsWindow && !lyricsWindow.isDestroyed() && lyricsWindow.isVisible()) {
-        lyricsWindow.webContents.send('floating-lyrics:update', payload);
+      if (lyricsWindow && !lyricsWindow.isDestroyed()) {
+        const pausedHidden =
+          Boolean(latestLyricsPayload.hideWhenPaused) && !Boolean(latestLyricsPayload.isPlaying);
+        const shouldIgnoreMouse = Boolean(latestLyricsPayload.clickThrough) || pausedHidden;
+        if (lastLyricsIgnoreMouse !== shouldIgnoreMouse) {
+          lastLyricsIgnoreMouse = shouldIgnoreMouse;
+          try {
+            lyricsWindow.setIgnoreMouseEvents(shouldIgnoreMouse, { forward: true });
+          } catch {
+            // ignore unsupported WM flags
+          }
+        }
+        const shouldLock = Boolean(latestLyricsPayload.locked);
+        if (lastLyricsLocked !== shouldLock) {
+          lastLyricsLocked = shouldLock;
+          try {
+            lyricsWindow.setMovable(!shouldLock);
+          } catch {
+            // ignore unsupported WM flags
+          }
+        }
+        if (lyricsWindow.isVisible()) {
+          lyricsWindow.webContents.send('floating-lyrics:update', payload);
+        }
       }
     }
   });
@@ -438,8 +517,44 @@ function registerIpcHandlers() {
     const width = Math.max(74, Math.min(540, Number(dims.width) || DEFAULT_BUBBLE_W));
     const height = Math.max(74, Math.min(220, Number(dims.height) || DEFAULT_BUBBLE_H));
     const b = lyricsWindow.getBounds();
-    const clamped = clampToWorkArea(b.x, b.y, width, height);
+    const currentClamped = clampToWorkArea(b.x, b.y, b.width, b.height);
+    const anchoredX = currentClamped.dockSide === 'right' ? b.x + b.width - width : b.x;
+    const clamped = clampToWorkArea(anchoredX, b.y, width, height);
     lyricsWindow.setBounds({ x: clamped.x, y: clamped.y, width, height }, true);
+    if (latestLyricsPayload) {
+      latestLyricsPayload = { ...latestLyricsPayload, dockSide: clamped.dockSide };
+    }
+    lyricsWindow.webContents.send('floating-lyrics:dock-update', clamped.dockSide);
+  });
+
+  ipcMain.on('floating-lyrics:set-dock-side', (_e, side) => {
+    const targetSide = side === 'left' ? 'left' : 'right';
+    if (latestLyricsPayload) {
+      latestLyricsPayload = { ...latestLyricsPayload, dockSide: targetSide };
+    }
+    const margin = 16;
+    if (lyricsWindow && !lyricsWindow.isDestroyed()) {
+      const b = lyricsWindow.getBounds();
+      const targetDisplay = pickTargetDisplay(b.x, b.y, b.width, b.height);
+      const wa = targetDisplay.workArea;
+      const targetX =
+        targetSide === 'left'
+          ? wa.x + margin
+          : Math.max(wa.x + margin, wa.x + wa.width - b.width - margin);
+      const clamped = clampToWorkArea(targetX, b.y, b.width, b.height);
+      lyricsWindow.setPosition(clamped.x, clamped.y, true);
+      writeSavedPillPosition({ x: clamped.x, y: clamped.y, dockSide: targetSide });
+      lyricsWindow.webContents.send('floating-lyrics:dock-update', targetSide);
+    } else {
+      const current = loadSavedPillPosition(DEFAULT_BUBBLE_W, DEFAULT_BUBBLE_H);
+      const targetDisplay = pickTargetDisplay(current.x, current.y, DEFAULT_BUBBLE_W, DEFAULT_BUBBLE_H);
+      const wa = targetDisplay.workArea;
+      const targetX =
+        targetSide === 'left'
+          ? wa.x + margin
+          : Math.max(wa.x + margin, wa.x + wa.width - DEFAULT_BUBBLE_W - margin);
+      writeSavedPillPosition({ x: Math.round(targetX), y: current.y, dockSide: targetSide });
+    }
   });
 
   ipcMain.on('floating-lyrics:close', () => {
@@ -454,15 +569,99 @@ function registerIpcHandlers() {
   ipcMain.on('styopify:quit', () => {
     void quitAppCleanly();
   });
+
+  ipcMain.handle('styopify:updater:get-state', () => {
+    if (updaterController) return updaterController.getState();
+    return {
+      phase: 'idle',
+      currentVersion: app.getVersion(),
+      availableVersion: null,
+      releaseDate: null,
+      releaseName: null,
+      releaseNotes: '',
+      releaseUrl: 'https://github.com/StylixXD/Styopify-Desktop/releases',
+      downloadProgress: 0,
+      bytesPerSecond: 0,
+      transferredBytes: 0,
+      totalBytes: 0,
+      packageFormat: app.isPackaged ? 'unknown' : 'dev',
+      supportsAutoUpdate: false,
+      statusMessage: 'Updater initializing...',
+      lastCheckedAt: null,
+      errorMessage: null,
+    };
+  });
+
+  ipcMain.handle('styopify:updater:check', async () => {
+    if (!updaterController) return null;
+    return updaterController.checkForUpdates({ manual: true });
+  });
+
+  ipcMain.handle('styopify:updater:download', async () => {
+    if (!updaterController) return null;
+    return updaterController.downloadUpdate();
+  });
+
+  ipcMain.handle('styopify:updater:install', () => {
+    if (!updaterController) return { ok: false, error: 'Updater not initialized.' };
+    return updaterController.quitAndInstall();
+  });
+
+  ipcMain.handle('styopify:updater:open-releases', async (_e, candidateUrl) => {
+    if (updaterController) {
+      return updaterController.openReleasesPage(typeof candidateUrl === 'string' ? candidateUrl : undefined);
+    }
+    await shell.openExternal('https://github.com/StylixXD/Styopify-Desktop/releases');
+    return true;
+  });
+
+  ipcMain.on('styopify:updater:set-auto-check', (_e, enabled) => {
+    lifecycleState.autoCheckUpdates = Boolean(enabled);
+    updaterController?.setAutoCheckEnabled(Boolean(enabled));
+  });
+}
+
+async function initDesktopUpdater() {
+  try {
+    const updaterEntry = pathToFileURL(path.join(APP_ROOT, 'dist-server', 'updater.mjs')).href;
+    const mod = await import(updaterEntry);
+    if (typeof mod.createUpdaterController !== 'function') return;
+    updaterController = mod.createUpdaterController({
+      currentVersion: app.getVersion(),
+      isPackaged: app.isPackaged,
+      platform: process.platform,
+      exePath: app.getPath('exe'),
+      env: process.env,
+      autoCheckEnabled: lifecycleState.autoCheckUpdates !== false,
+      onStateChange: (nextState) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('styopify:updater:state-changed', nextState);
+        }
+      },
+      onBeforeInstall: () => {
+        isQuitting = true;
+      },
+      openExternal: (safeUrl) => {
+        if (isSafeExternalUrl(safeUrl)) {
+          return shell.openExternal(safeUrl);
+        }
+      },
+      log: (msg) => logStartup(msg),
+    });
+    updaterController.scheduleStartupCheck(6500);
+  } catch (err) {
+    logStartup(`Auto-updater initialization skipped: ${err instanceof Error ? err.message : String(err)}`);
+  }
 }
 
 // Optional tray bonus — Floating Lyrics lifecycle NEVER depends on tray availability!
 function createOptionalTray() {
+  if (tray && !tray.isDestroyed()) return tray;
   try {
     const icon = nativeImage.createFromPath(getAppIconPath()).resize({ width: 22, height: 22 });
-    if (icon.isEmpty()) return;
+    if (icon.isEmpty()) return null;
     tray = new Tray(icon);
-    tray.setToolTip('Styopify');
+    tray.setToolTip('Styopify — Playing in System Tray');
     const contextMenu = Menu.buildFromTemplate([
       { label: 'Show Styopify', click: () => restoreMainWindow() },
       { type: 'separator' },
@@ -478,9 +677,12 @@ function createOptionalTray() {
       { label: 'Quit Styopify', click: () => quitAppCleanly() },
     ]);
     tray.setContextMenu(contextMenu);
+    tray.on('click', () => restoreMainWindow());
     tray.on('double-click', () => restoreMainWindow());
+    return tray;
   } catch {
-    // System tray is strictly optional; floating bubble handles background control directly
+    // Fallback if desktop environment lacks system tray support
+    return null;
   }
 }
 
@@ -531,26 +733,23 @@ async function createWindow() {
     }
   });
 
-  // Automatic Floating Bubble lifecycle on minimize (zero tray dependency)
+  // Minimize app -> automatically open Floating Bubble
   mainWindow.on('minimize', () => {
-    if (
-      lifecycleState.floatingLyricsEnabled &&
-      lifecycleState.floatingLyricsAutoShow &&
-      lifecycleState.hasActiveTrack
-    ) {
+    if (lifecycleState.floatingLyricsAutoShow !== false) {
       showNativeFloatingLyrics({ focus: false });
     }
   });
 
-  // Automatic Floating Bubble lifecycle on close: keep music playing & surface single bubble
+  // Close button (X) -> hide main window cleanly into System Tray without opening Floating Bubble
   mainWindow.on('close', (event) => {
     if (isQuitting) return;
-    const shouldKeepAliveWithBubble =
-      lifecycleState.hasActiveTrack &&
-      ((lifecycleState.floatingLyricsEnabled && lifecycleState.floatingLyricsAutoShow) ||
-        (lifecycleState.keepPlayingWhenClosed && lifecycleState.isPlaying));
-
-    if (shouldKeepAliveWithBubble) {
+    if (lifecycleState.keepPlayingWhenClosed === false) return;
+    const activeTray = createOptionalTray();
+    if (activeTray) {
+      event.preventDefault();
+      mainWindow.hide();
+    } else if (lifecycleState.hasActiveTrack && lifecycleState.isPlaying) {
+      // Fallback only if OS has no system tray at all so playback isn't orphaned unreachable
       event.preventDefault();
       mainWindow.hide();
       showNativeFloatingLyrics({ focus: false });
@@ -575,6 +774,7 @@ async function createWindow() {
 
   await mainWindow.loadURL(url);
   createOptionalTray();
+  void initDesktopUpdater();
 
   try {
     globalShortcut.register('CommandOrControl+Shift+L', () => {
@@ -634,6 +834,7 @@ app.on('window-all-closed', () => {
 
 app.on('before-quit', async () => {
   isQuitting = true;
+  updaterController?.dispose();
   if (serverHandle) {
     try {
       await serverHandle.close();

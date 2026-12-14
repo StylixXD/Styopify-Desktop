@@ -16,7 +16,7 @@ body:
     attributes:
       label: Styopify version
       description: The version shown in Settings or the release tag.
-      placeholder: "1.2.1"
+      placeholder: "1.0.0"
     validations:
       required: true
 
@@ -30,8 +30,6 @@ body:
         - Linux .rpm
         - Linux AppImage
         - Linux .tar.gz
-        - Windows installer
-        - Windows portable ZIP
         - Built from source
     validations:
       required: true
@@ -40,7 +38,7 @@ body:
     id: os
     attributes:
       label: Operating system
-      placeholder: "Ubuntu 24.04, Windows 11 23H2, Fedora 41..."
+      placeholder: "Ubuntu 24.04, Fedora 41, Arch Linux..."
     validations:
       required: true
 

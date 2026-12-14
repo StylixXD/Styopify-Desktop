@@ -8,8 +8,15 @@ import { DEFAULT_DISCORD_CONFIG } from '../../core/types';
 import type { StyopifyErrorCode } from '../../core/errorHandling';
 import {
   resolveStyopifyDiscordAppId,
-  STYOPIFY_DISCORD_LOGO_URL,
 } from '../../core/discordAppConfig';
+import {
+  mapDiscordActivityTypeCode,
+  renderDiscordActivityConfig,
+  type DiscordTemplateInput,
+  type RenderedDiscordActivity,
+} from '../../core/discordPresets';
+
+export type { RenderedDiscordActivity, DiscordTemplateInput };
 
 const OP_HANDSHAKE = 0;
 const OP_FRAME = 1;
@@ -21,18 +28,8 @@ const CLEAR_GRACE_MS = 5_000;
 const RECONNECT_HEARTBEAT_MS = 15_000;
 const SET_ACTIVITY_ACK_TIMEOUT_MS = 850;
 
-export interface RenderedDiscordActivity {
-  activityType: 'listening' | 'playing';
-  activityName: string;
-  details: string;
-  stateText: string;
-  largeImageKey?: string;
-  largeImageText?: string;
-  smallImageKey?: string;
-  smallImageText?: string;
-  startTimestampSec?: number;
-  endTimestampSec?: number;
-  buttons: Array<{ label: string; url: string }>;
+export interface RenderedDiscordActivityRemoved {
+  _unused?: never;
 }
 
 export interface DiscordIpcStatus {
@@ -94,145 +91,11 @@ export function decodeIpcFrames(buffer: Buffer): { frames: DecodedIpcFrame[]; re
   return { frames, remainder: buffer.subarray(offset) };
 }
 
-function interpolateTemplate(
-  template: string,
-  vars: { title: string; artist: string; album: string }
-): string {
-  return (template || '')
-    .replace(/\{title\}/gi, vars.title)
-    .replace(/\{artist\}/gi, vars.artist)
-    .replace(/\{album\}/gi, vars.album)
-    .replace(/\s{2,}/g, ' ')
-    .trim();
-}
-
-function isPublicHttpUrl(url: string): boolean {
-  try {
-    const u = new URL(url.trim());
-    if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
-    const host = u.hostname.toLowerCase();
-    if (
-      host === 'localhost' ||
-      host === '127.0.0.1' ||
-      host === '::1' ||
-      host === '0.0.0.0' ||
-      host.endsWith('.local') ||
-      /^10\./.test(host) ||
-      /^192\.168\./.test(host) ||
-      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
-      /^169\.254\./.test(host)
-    ) {
-      return false;
-    }
-    return url.trim().length <= 256;
-  } catch {
-    return false;
-  }
-}
-
-function clampDiscordField(text: string, fallback = ''): string {
-  const clean = text.trim().slice(0, 128);
-  if (!clean) {
-    if (!fallback) return '';
-    return fallback.length >= 2 ? fallback.slice(0, 128) : `${fallback} `;
-  }
-  return clean.length >= 2 ? clean : `${clean} `;
-}
-
 export function renderDiscordActivity(
-  input: {
-    title: string;
-    artist: string;
-    album: string;
-    artworkUrl?: string;
-    durationSec: number;
-    positionSec: number;
-    isPlaying: boolean;
-  },
+  input: DiscordTemplateInput,
   rawConfig?: Partial<DiscordPresenceConfig>
 ): RenderedDiscordActivity {
-  const cfg: DiscordPresenceConfig = { ...DEFAULT_DISCORD_CONFIG, ...(rawConfig || {}) };
-  const vars = {
-    title: input.title || 'Unknown Track',
-    artist: input.artist || 'Unknown Artist',
-    album: input.album || 'Single',
-  };
-
-  const details = cfg.showTrackTitle
-    ? clampDiscordField(interpolateTemplate(cfg.detailsTemplate || '{title}', vars), vars.title)
-    : '';
-  const stateText = cfg.showArtist
-    ? clampDiscordField(
-        interpolateTemplate(cfg.stateTemplate || 'by {artist}', vars),
-        `by ${vars.artist}`
-      )
-    : '';
-  const largeImageText = cfg.showAlbum
-    ? clampDiscordField(interpolateTemplate(cfg.largeImageText || '{album}', vars), vars.album)
-    : clampDiscordField(cfg.activityName || 'Styopify', 'Styopify');
-
-  let largeImageKey: string | undefined;
-  if (cfg.largeImageMode === 'artwork') {
-    largeImageKey =
-      input.artworkUrl && isPublicHttpUrl(input.artworkUrl)
-        ? input.artworkUrl.trim()
-        : STYOPIFY_DISCORD_LOGO_URL;
-  } else if (cfg.largeImageMode === 'app-logo') {
-    largeImageKey = STYOPIFY_DISCORD_LOGO_URL;
-  }
-
-  let smallImageKey: string | undefined;
-  let smallImageText: string | undefined;
-  if (cfg.smallImageMode === 'playback-status') {
-    smallImageText = clampDiscordField(
-      input.isPlaying ? cfg.smallImageText || 'Playing on Styopify' : 'Paused'
-    );
-    // Use the verified app icon URL as badge when large artwork is a cover (app has no custom 'play_icon' asset uploaded)
-    if (largeImageKey && largeImageKey !== STYOPIFY_DISCORD_LOGO_URL) {
-      smallImageKey = STYOPIFY_DISCORD_LOGO_URL;
-    }
-  } else if (cfg.smallImageMode === 'app-logo') {
-    smallImageKey = STYOPIFY_DISCORD_LOGO_URL;
-    smallImageText = clampDiscordField(cfg.smallImageText || 'Styopify', 'Styopify');
-  }
-
-  let startTimestampSec: number | undefined;
-  let endTimestampSec: number | undefined;
-  if (cfg.showTimestamps && input.isPlaying && input.durationSec > 0) {
-    const nowSec = Math.floor(Date.now() / 1000);
-    const pos = Math.max(0, Math.min(input.durationSec, input.positionSec));
-    startTimestampSec = Math.max(1, nowSec - Math.floor(pos));
-    if (cfg.showRemainingTime) {
-      const candidateEnd = startTimestampSec + Math.ceil(input.durationSec);
-      if (candidateEnd > startTimestampSec) {
-        endTimestampSec = candidateEnd;
-      }
-    }
-  }
-
-  const buttons: Array<{ label: string; url: string }> = [];
-  if (cfg.showButtons) {
-    if (cfg.button1Label.trim() && isPublicHttpUrl(cfg.button1Url)) {
-      buttons.push({ label: cfg.button1Label.trim().slice(0, 32), url: cfg.button1Url.trim() });
-    }
-    if (cfg.button2Label.trim() && isPublicHttpUrl(cfg.button2Url)) {
-      buttons.push({ label: cfg.button2Label.trim().slice(0, 32), url: cfg.button2Url.trim() });
-    }
-  }
-
-  return {
-    activityType: cfg.activityType === 'playing' ? 'playing' : 'listening',
-    activityName: (cfg.activityName || 'Styopify').trim().slice(0, 64),
-    details: details.slice(0, 128),
-    stateText: stateText.slice(0, 128),
-    largeImageKey,
-    largeImageText: largeImageText.slice(0, 128),
-    smallImageKey,
-    smallImageText: smallImageText?.slice(0, 128),
-    startTimestampSec,
-    endTimestampSec,
-    buttons,
-  };
+  return renderDiscordActivityConfig(input, rawConfig);
 }
 
 /**
@@ -252,6 +115,7 @@ export function getDiscordIpcCandidates(
     return pipes;
   }
 
+  const posix = path.posix;
   const effectiveUid = typeof uid === 'number' ? uid : process.getuid ? process.getuid() : undefined;
   const runtimeDir = env.XDG_RUNTIME_DIR || (effectiveUid !== undefined ? `/run/user/${effectiveUid}` : '');
   const runUserDirs: string[] = [];
@@ -260,18 +124,18 @@ export function getDiscordIpcCandidates(
       if (fs.existsSync('/run/user')) {
         for (const entry of fs.readdirSync('/run/user', { withFileTypes: true })) {
           if (entry.isDirectory()) {
-            const p = path.join('/run/user', entry.name);
+            const p = posix.join('/run/user', entry.name);
             runUserDirs.push(
               p,
-              path.join(p, 'app', 'com.discordapp.Discord'),
-              path.join(p, 'app', 'com.discordapp.DiscordCanary'),
-              path.join(p, 'app', 'com.discordapp.DiscordPTB'),
-              path.join(p, 'app', 'dev.vencord.Vesktop'),
-              path.join(p, '.flatpak', 'com.discordapp.Discord', 'xdg-run'),
-              path.join(p, 'snap.discord'),
-              path.join(p, 'snap.discord-canary'),
-              path.join(p, 'snap.discord-ptb'),
-              path.join(p, 'snap.vesktop')
+              posix.join(p, 'app', 'com.discordapp.Discord'),
+              posix.join(p, 'app', 'com.discordapp.DiscordCanary'),
+              posix.join(p, 'app', 'com.discordapp.DiscordPTB'),
+              posix.join(p, 'app', 'dev.vencord.Vesktop'),
+              posix.join(p, '.flatpak', 'com.discordapp.Discord', 'xdg-run'),
+              posix.join(p, 'snap.discord'),
+              posix.join(p, 'snap.discord-canary'),
+              posix.join(p, 'snap.discord-ptb'),
+              posix.join(p, 'snap.vesktop')
             );
           }
         }
@@ -283,20 +147,20 @@ export function getDiscordIpcCandidates(
 
   const baseDirs = [
     runtimeDir,
-    runtimeDir ? path.join(runtimeDir, 'app', 'com.discordapp.Discord') : '',
-    runtimeDir ? path.join(runtimeDir, 'app', 'com.discordapp.DiscordCanary') : '',
-    runtimeDir ? path.join(runtimeDir, 'app', 'com.discordapp.DiscordPTB') : '',
-    runtimeDir ? path.join(runtimeDir, 'app', 'dev.vencord.Vesktop') : '',
-    runtimeDir ? path.join(runtimeDir, '.flatpak', 'com.discordapp.Discord', 'xdg-run') : '',
-    runtimeDir ? path.join(runtimeDir, 'snap.discord') : '',
-    runtimeDir ? path.join(runtimeDir, 'snap.discord-canary') : '',
-    runtimeDir ? path.join(runtimeDir, 'snap.discord-ptb') : '',
-    runtimeDir ? path.join(runtimeDir, 'snap.vesktop') : '',
+    runtimeDir ? posix.join(runtimeDir, 'app', 'com.discordapp.Discord') : '',
+    runtimeDir ? posix.join(runtimeDir, 'app', 'com.discordapp.DiscordCanary') : '',
+    runtimeDir ? posix.join(runtimeDir, 'app', 'com.discordapp.DiscordPTB') : '',
+    runtimeDir ? posix.join(runtimeDir, 'app', 'dev.vencord.Vesktop') : '',
+    runtimeDir ? posix.join(runtimeDir, '.flatpak', 'com.discordapp.Discord', 'xdg-run') : '',
+    runtimeDir ? posix.join(runtimeDir, 'snap.discord') : '',
+    runtimeDir ? posix.join(runtimeDir, 'snap.discord-canary') : '',
+    runtimeDir ? posix.join(runtimeDir, 'snap.discord-ptb') : '',
+    runtimeDir ? posix.join(runtimeDir, 'snap.vesktop') : '',
     ...runUserDirs,
     env.TMPDIR || '',
     env.TMP || '',
     env.TEMP || '',
-    os.tmpdir(),
+    platform === process.platform ? os.tmpdir() : '',
     '/tmp',
   ].filter(Boolean);
 
@@ -304,7 +168,7 @@ export function getDiscordIpcCandidates(
   const candidates: string[] = [];
   for (const dir of uniqueDirs) {
     for (let i = 0; i < 10; i++) {
-      candidates.push(path.join(dir, `discord-ipc-${i}`));
+      candidates.push(posix.join(dir, `discord-ipc-${i}`));
     }
   }
   return candidates;
@@ -323,6 +187,9 @@ export class LocalDiscordRpcClient {
   private customCandidates?: string[];
   private clearGraceTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectTimer: ReturnType<typeof setInterval> | null = null;
+  private throttleTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastSentSignature = '';
+  private lastSentAtMs = 0;
   private lastDesiredPayload: {
     rendered: RenderedDiscordActivity;
     options: { enabled: boolean; isPlaying: boolean; config?: Partial<DiscordPresenceConfig> };
@@ -666,7 +533,7 @@ export class LocalDiscordRpcClient {
     // Discord Local IPC SET_ACTIVITY derives the display name from client_id and rejects a `name` property
     const activity: Record<string, unknown> = {};
     if (includeType) {
-      activity.type = rendered.activityType === 'playing' ? 0 : 2;
+      activity.type = mapDiscordActivityTypeCode(rendered.activityType);
     }
     if (rendered.details) activity.details = rendered.details;
     if (rendered.stateText) activity.state = rendered.stateText;
@@ -685,6 +552,32 @@ export class LocalDiscordRpcClient {
     return activity;
   }
 
+  private cancelPendingThrottle(): void {
+    if (this.throttleTimer) {
+      clearTimeout(this.throttleTimer);
+      this.throttleTimer = null;
+    }
+  }
+
+  private buildPayloadSignature(
+    rendered: RenderedDiscordActivity,
+    options: { enabled: boolean; isPlaying: boolean; config?: Partial<DiscordPresenceConfig> }
+  ): string {
+    return JSON.stringify([
+      options.enabled,
+      options.isPlaying,
+      rendered.activityType,
+      rendered.details,
+      rendered.stateText,
+      rendered.largeImageKey,
+      rendered.largeImageText,
+      rendered.smallImageKey,
+      rendered.smallImageText,
+      rendered.buttons,
+      options.config?.clientId || '',
+    ]);
+  }
+
   async setActivity(
     rendered: RenderedDiscordActivity,
     options: { enabled: boolean; isPlaying: boolean; config?: Partial<DiscordPresenceConfig> }
@@ -693,19 +586,44 @@ export class LocalDiscordRpcClient {
     this.lastDesiredPayload = { rendered, options };
 
     if (!options.enabled) {
+      this.cancelPendingThrottle();
       this.cancelPendingClear();
       this.stopReconnectHeartbeat();
+      this.lastSentSignature = '';
       this.clearActivity();
       this.disconnect();
       return this.getStatus();
     }
 
     if (!options.isPlaying && cfg.clearOnPause) {
+      this.cancelPendingThrottle();
       // LastWave-style 5s grace period so track transitions / EOF dips don't blink presence off
       this.scheduleDelayedClear();
       return this.getStatus();
     }
 
+    const signature = this.buildPayloadSignature(rendered, options);
+    const minIntervalMs = Math.max(1000, Math.min(60_000, Number(cfg.updateIntervalSec || 15) * 1000));
+    const elapsedMs = Date.now() - this.lastSentAtMs;
+    if (
+      this.connected &&
+      this.handshakeVerified &&
+      signature === this.lastSentSignature &&
+      elapsedMs < minIntervalMs
+    ) {
+      this.cancelPendingThrottle();
+      const waitMs = Math.max(250, minIntervalMs - elapsedMs);
+      this.throttleTimer = setTimeout(() => {
+        this.throttleTimer = null;
+        if (this.lastDesiredPayload) {
+          void this.setActivity(this.lastDesiredPayload.rendered, this.lastDesiredPayload.options);
+        }
+      }, waitMs);
+      this.throttleTimer.unref?.();
+      return this.getStatus();
+    }
+
+    this.cancelPendingThrottle();
     this.cancelPendingClear();
     this.ensureReconnectHeartbeat();
 
@@ -753,6 +671,8 @@ export class LocalDiscordRpcClient {
 
     if (ack.ok) {
       this.lastUpdatedAt = new Date().toISOString();
+      this.lastSentSignature = signature;
+      this.lastSentAtMs = Date.now();
     } else {
       this.errorCode = 'DISCORD_RPC_FAILED';
       this.lastError = ack.error || 'Discord rejected the Rich Presence update.';
@@ -765,6 +685,8 @@ export class LocalDiscordRpcClient {
   }
 
   clearActivity(): void {
+    this.cancelPendingThrottle();
+    this.lastSentSignature = '';
     if (!this.connected || !this.handshakeVerified || !this.socket) return;
     try {
       this.socket.write(
@@ -781,8 +703,10 @@ export class LocalDiscordRpcClient {
   }
 
   disconnect(): void {
+    this.cancelPendingThrottle();
     this.cancelPendingClear();
     this.stopReconnectHeartbeat();
+    this.lastSentSignature = '';
     this.socketPath = null;
     this.closeSocketOnly();
   }

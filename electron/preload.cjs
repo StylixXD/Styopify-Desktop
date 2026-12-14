@@ -35,8 +35,20 @@ contextBridge.exposeInMainWorld('styopifyDesktop', {
   },
   sendFloatingLyricsControl: (action) => ipcRenderer.send('floating-lyrics:control', action),
   resizeFloatingLyricsWindow: (dims) => ipcRenderer.send('floating-lyrics:resize', dims),
+  setFloatingLyricsDockSide: (side) => ipcRenderer.send('floating-lyrics:set-dock-side', side),
   closeFloatingLyricsWindow: () => ipcRenderer.send('floating-lyrics:close'),
   minimizeFloatingLyricsWindow: () => ipcRenderer.send('floating-lyrics:minimize'),
   restoreMainWindow: () => ipcRenderer.send('styopify:restore-main'),
   quitApp: () => ipcRenderer.send('styopify:quit'),
+  getUpdaterState: () => ipcRenderer.invoke('styopify:updater:get-state'),
+  checkForUpdates: () => ipcRenderer.invoke('styopify:updater:check'),
+  downloadUpdate: () => ipcRenderer.invoke('styopify:updater:download'),
+  installUpdate: () => ipcRenderer.invoke('styopify:updater:install'),
+  openReleasesPage: (url) => ipcRenderer.invoke('styopify:updater:open-releases', url),
+  setAutoCheckUpdates: (enabled) => ipcRenderer.send('styopify:updater:set-auto-check', Boolean(enabled)),
+  onUpdaterStateChanged: (callback) => {
+    const listener = (_event, state) => callback(state);
+    ipcRenderer.on('styopify:updater:state-changed', listener);
+    return () => ipcRenderer.removeListener('styopify:updater:state-changed', listener);
+  },
 });

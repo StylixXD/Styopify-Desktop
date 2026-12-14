@@ -15,6 +15,50 @@ interface StoredCookiePayload {
   netscapeText: string;
   sapisid: string | null;
   cookieCount: number;
+  expiredCount?: number;
+  earliestExpiryIso?: string | null;
+}
+
+function summarizeCookieExpiry(netscapeText: string): {
+  expiredCount: number;
+  earliestExpiryIso: string | null;
+  activeNetscapeText: string;
+  activeCookieHeader: string;
+  activeCount: number;
+} {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const lines = (netscapeText || '').split(/\r?\n/);
+  let expiredCount = 0;
+  let earliestSec: number | null = null;
+  const keptLines: string[] = ['# Netscape HTTP Cookie File'];
+  const headerPairs: string[] = [];
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const cols = trimmed.split('\t');
+    if (cols.length < 7) continue;
+    const expSec = Number(cols[4] || 0);
+    if (Number.isFinite(expSec) && expSec > 0) {
+      if (expSec <= nowSec) {
+        expiredCount += 1;
+        continue;
+      }
+      if (earliestSec === null || expSec < earliestSec) {
+        earliestSec = expSec;
+      }
+    }
+    keptLines.push(trimmed);
+    headerPairs.push(`${cols[5]}=${cols[6]}`);
+  }
+
+  return {
+    expiredCount,
+    earliestExpiryIso: earliestSec !== null ? new Date(earliestSec * 1000).toISOString() : null,
+    activeNetscapeText: keptLines.join('\n') + '\n',
+    activeCookieHeader: headerPairs.join('; '),
+    activeCount: headerPairs.length,
+  };
 }
 
 function readStoredPayload(db: DatabaseSync): { payload: StoredCookiePayload; updatedAt: string | null } | null {
@@ -23,6 +67,20 @@ function readStoredPayload(db: DatabaseSync): { payload: StoredCookiePayload; up
   try {
     const parsed = JSON.parse(rec.accessToken) as StoredCookiePayload;
     if (!parsed || typeof parsed.cookieHeader !== 'string' || !parsed.cookieHeader) return null;
+    if (parsed.netscapeText) {
+      const expSummary = summarizeCookieExpiry(parsed.netscapeText);
+      return {
+        payload: {
+          ...parsed,
+          cookieHeader: expSummary.activeCookieHeader || parsed.cookieHeader,
+          netscapeText: expSummary.activeCookieHeader ? expSummary.activeNetscapeText : '',
+          cookieCount: expSummary.activeCount > 0 || expSummary.expiredCount > 0 ? expSummary.activeCount : parsed.cookieCount,
+          expiredCount: expSummary.expiredCount,
+          earliestExpiryIso: expSummary.earliestExpiryIso,
+        },
+        updatedAt: rec.lastSyncedAt,
+      };
+    }
     return { payload: parsed, updatedAt: rec.lastSyncedAt };
   } catch {
     return null;
@@ -36,13 +94,17 @@ export function getYouTubeCookiesStatus(db: DatabaseSync): YouTubeCookiesStatus 
       configured: false,
       cookieCount: 0,
       hasSapisid: false,
+      expiredCount: 0,
+      earliestExpiryIso: null,
       updatedAt: null,
     };
   }
   return {
-    configured: true,
+    configured: stored.payload.cookieCount > 0,
     cookieCount: stored.payload.cookieCount,
     hasSapisid: Boolean(stored.payload.sapisid),
+    expiredCount: stored.payload.expiredCount || 0,
+    earliestExpiryIso: stored.payload.earliestExpiryIso ?? null,
     updatedAt: stored.updatedAt,
   };
 }
@@ -69,11 +131,22 @@ export function saveYouTubeCookies(
     };
   }
 
+  const expiry = summarizeCookieExpiry(parsed.netscapeText);
+  if (expiry.expiredCount > 0 && expiry.activeCount === 0) {
+    return {
+      ok: false,
+      status: getYouTubeCookiesStatus(db),
+      error: `All ${expiry.expiredCount} cookie entries appear expired. Export a fresh YouTube session and try again.`,
+    };
+  }
+
   const payload: StoredCookiePayload = {
-    cookieHeader: parsed.cookieHeader,
-    netscapeText: parsed.netscapeText,
+    cookieHeader: expiry.activeCookieHeader || parsed.cookieHeader,
+    netscapeText: expiry.activeCookieHeader ? expiry.activeNetscapeText : parsed.netscapeText,
     sapisid: parsed.sapisid,
-    cookieCount: parsed.cookieCount,
+    cookieCount: expiry.activeCount || parsed.cookieCount,
+    expiredCount: expiry.expiredCount,
+    earliestExpiryIso: expiry.earliestExpiryIso,
   };
 
   const now = new Date().toISOString();
@@ -82,7 +155,7 @@ export function saveYouTubeCookies(
     accessToken: JSON.stringify(payload),
     refreshToken: '',
     expiresAt: null,
-    username: `YouTube Cookies (${parsed.cookieCount})`,
+    username: `YouTube Cookies (${payload.cookieCount})`,
     profileUrl: '',
     storefront: '',
     lastSyncedAt: now,
@@ -93,8 +166,10 @@ export function saveYouTubeCookies(
     ok: true,
     status: {
       configured: true,
-      cookieCount: parsed.cookieCount,
-      hasSapisid: Boolean(parsed.sapisid),
+      cookieCount: payload.cookieCount,
+      hasSapisid: Boolean(payload.sapisid),
+      expiredCount: expiry.expiredCount,
+      earliestExpiryIso: expiry.earliestExpiryIso,
       updatedAt: now,
     },
   };
@@ -106,6 +181,8 @@ export function clearYouTubeCookies(db: DatabaseSync): YouTubeCookiesStatus {
     configured: false,
     cookieCount: 0,
     hasSapisid: false,
+    expiredCount: 0,
+    earliestExpiryIso: null,
     updatedAt: null,
   };
 }
@@ -145,6 +222,13 @@ export async function withTempYouTubeCookieFile<T>(
   }
   const tmpFile = path.join(os.tmpdir(), `styopify-yt-cookies-${crypto.randomBytes(12).toString('hex')}.txt`);
   fs.writeFileSync(tmpFile, stored.payload.netscapeText, { encoding: 'utf8', mode: 0o600 });
+  if (process.platform !== 'win32') {
+    try {
+      fs.chmodSync(tmpFile, 0o600);
+    } catch {
+      // ignore chmod errors on unsupported filesystems
+    }
+  }
   try {
     return await fn(tmpFile);
   } finally {

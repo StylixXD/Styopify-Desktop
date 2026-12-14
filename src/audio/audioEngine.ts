@@ -98,7 +98,10 @@ function formatFriendlyPlaybackError(err: unknown): string | null {
   if (/notallowed|user didn't interact|gesture/i.test(msg)) {
     return 'Click Play to start audio playback.';
   }
-  return 'Unable to stream this track right now. Try retrying or skipping to the next track.';
+  // Any other media failure is recoverable by the player: surface it through the
+  // playback-error callback so the same recording is retried instead of replacing
+  // the selected track or advancing the queue.
+  return null;
 }
 
 class StyopifyAudioEngine {
@@ -108,10 +111,13 @@ class StyopifyAudioEngine {
   private preloadedTrackId: string | null = null;
   private preloadedUrl: string | null = null;
   private crossfadeTimer: ReturnType<typeof setTimeout> | null = null;
+  private stallWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
+  private stallRecoveryTrackId: string | null = null;
+  private stallRecoveryCount = 0;
   private gaplessEnabled = true;
   private transitionMode: TransitionMode = 'crossfade';
   private transitionTriggeredTrackId: string | null = null;
-  private transitionCallback: (() => void) | null = null;
+  private transitionCallback: (() => boolean) | null = null;
   private loadGuard = new PlaybackGenerationGuard();
 
   // Playback behavior & Audio Lab DSP state
@@ -181,6 +187,7 @@ class StyopifyAudioEngine {
 
   private listeners = new Set<Listener>();
   private endedCallback: (() => void) | null = null;
+  private crossfadeRevertCallback: ((trackId: string) => void) | null = null;
   private playbackErrorCallback: ((trackId: string, resumeSec: number) => void) | null = null;
   private mediaActionCallbacks: {
     onNext?: () => void;
@@ -250,14 +257,19 @@ class StyopifyAudioEngine {
           buffered,
         });
       },
-      onError: (msg) => {
+      onError: () => {
         if (this.activeMode !== 'youtube') return;
         this.updateSnapshot({
           isPlaying: false,
           loading: false,
           crossfading: false,
-          error: msg,
+          error: null,
         });
+        if (this.currentTrackId && this.playbackErrorCallback) {
+          this.playbackErrorCallback(this.currentTrackId, this.snapshot.currentTime);
+          return;
+        }
+        this.updateSnapshot({ error: 'Playback could not start for this recording.' });
       },
     });
   }
@@ -296,18 +308,29 @@ class StyopifyAudioEngine {
         buffered,
       });
 
-      // Skip Silence detection (HTML5 playback with Web Audio analyser active)
-      if (this.skipSilence && !el.paused && this.analyser && duration > 15 && currentTime < duration - 4) {
+      // Conservative Skip Silence detection (OFF by default: <= -54 dB, sustained >= 1800ms,
+      // never during first 6s or last 12s, and never seeks past duration - 3s)
+      if (
+        this.skipSilence &&
+        !el.paused &&
+        this.analyser &&
+        duration > 24 &&
+        currentTime >= 6 &&
+        currentTime < duration - 12
+      ) {
         const now = performance.now();
         const dt = this.lastSilenceCheckTs ? Math.min(500, now - this.lastSilenceCheckTs) : 0;
         this.lastSilenceCheckTs = now;
         const meter = this.getPeakLevelDb();
-        if (meter.rmsDb <= -46) {
+        if (meter.rmsDb <= -54) {
           this.silenceAccumMs += dt;
-          if (this.silenceAccumMs >= 950) {
+          if (this.silenceAccumMs >= 1800) {
             this.silenceAccumMs = 0;
             try {
-              el.currentTime = Math.min(duration - 1.5, currentTime + 0.65);
+              const nextPos = Math.min(duration - 3, currentTime + 0.55);
+              if (nextPos > currentTime + 0.1) {
+                el.currentTime = nextPos;
+              }
             } catch {
               // ignore seek error
             }
@@ -320,7 +343,7 @@ class StyopifyAudioEngine {
         this.lastSilenceCheckTs = 0;
       }
 
-      // Automatic Crossfade / AutoMix / Gapless transition trigger before track ends
+      // Automatic Crossfade / CrossMix transition trigger before track ends (never fires for off/gapless)
       if (
         !el.paused &&
         this.transitionCallback &&
@@ -334,13 +357,20 @@ class StyopifyAudioEngine {
           currentTime
         );
         if (plan.shouldTrigger) {
-          this.transitionTriggeredTrackId = this.currentTrackId;
-          this.transitionCallback();
+          // Only mark the cycle as transitioned when the caller actually accepted
+          // the handoff (next recording prepared). Otherwise the track must reach
+          // its natural 'ended' event and advance normally instead of stalling.
+          const outgoingTrackId = this.currentTrackId;
+          const accepted = this.transitionCallback ? this.transitionCallback() : false;
+          if (accepted) {
+            this.transitionTriggeredTrackId = outgoingTrackId;
+          }
         }
       }
     });
 
     el.addEventListener('loadedmetadata', () => {
+      this.clearStallWatchdog();
       this.applyPendingSeek(deckIndex, el);
       if (this.activeDeck !== deckIndex) return;
       this.updateSnapshot({
@@ -351,6 +381,7 @@ class StyopifyAudioEngine {
     });
 
     el.addEventListener('playing', () => {
+      this.clearStallWatchdog();
       this.applyPendingSeek(deckIndex, el);
       if (this.activeDeck !== deckIndex) return;
       this.updateSnapshot({ isPlaying: true, loading: false, error: null });
@@ -362,6 +393,7 @@ class StyopifyAudioEngine {
     });
 
     el.addEventListener('pause', () => {
+      this.clearStallWatchdog();
       if (this.activeDeck !== deckIndex) return;
       this.updateSnapshot({ isPlaying: false });
       this.stopSpatialLoop();
@@ -374,23 +406,63 @@ class StyopifyAudioEngine {
     el.addEventListener('waiting', () => {
       if (this.activeDeck !== deckIndex) return;
       this.updateSnapshot({ loading: true });
+      this.armStallWatchdog(deckIndex);
     });
 
     el.addEventListener('canplay', () => {
+      this.clearStallWatchdog();
       this.applyPendingSeek(deckIndex, el);
       if (this.activeDeck !== deckIndex) return;
       this.updateSnapshot({ loading: false });
     });
 
     el.addEventListener('ended', () => {
+      this.clearStallWatchdog();
       if (this.activeDeck !== deckIndex) return;
       this.updateSnapshot({ isPlaying: false });
       this.stopSpatialLoop();
       this.stopMixGuard();
+      // Single-advance guard: if an overlapping transition already dispatched for this exact track cycle,
+      // do NOT fire endedCallback a second time and skip a song. If the handoff
+      // never actually started (incoming deck still silent), fall through so the
+      // queue advances instead of stalling at the end of the recording.
+      if (this.currentTrackId && this.transitionTriggeredTrackId === this.currentTrackId) {
+        const incoming = this.standbyEl;
+        const handoffStarted =
+          this.activeMode === 'youtube' ||
+          (this.transitionTriggeredTrackId !== null && this.activeDeck !== deckIndex) ||
+          !incoming.paused ||
+          incoming.currentTime > 0;
+        if (handoffStarted) return;
+      }
+
+      // Premature end of a proxied online stream is a recoverable source failure,
+      // not a completed song: re-resolve the same recording at the same position
+      // instead of advancing the queue. Local files keep their normal end.
+      const mediaDuration = Number.isFinite(el.duration) ? el.duration : this.snapshot.duration;
+      const src = el.currentSrc || el.getAttribute('src') || '';
+      const proxiedOnline = src.includes('/api/providers/stream-proxy');
+      if (
+        proxiedOnline &&
+        this.currentTrackId &&
+        this.playbackErrorCallback &&
+        mediaDuration > 20 &&
+        el.currentTime > 0 &&
+        el.currentTime < mediaDuration - 3 &&
+        this.stallRecoveryCount < 2
+      ) {
+        this.stallRecoveryTrackId = this.currentTrackId;
+        this.stallRecoveryCount += 1;
+        this.updateSnapshot({ isPlaying: false, loading: true });
+        this.playbackErrorCallback(this.currentTrackId, el.currentTime);
+        return;
+      }
+
       this.endedCallback?.();
     });
 
     el.addEventListener('error', () => {
+      this.clearStallWatchdog();
       if (this.activeDeck !== deckIndex) return;
       if (!el.getAttribute('src')) return;
       const resumePos = el.currentTime > 0 ? el.currentTime : this.snapshot.currentTime;
@@ -401,7 +473,7 @@ class StyopifyAudioEngine {
       this.updateSnapshot({
         isPlaying: false,
         loading: false,
-        error: 'Unable to stream this track right now. Try retrying or skipping to the next track.',
+        error: 'This recording could not be streamed from its source.',
       });
     });
 
@@ -707,8 +779,23 @@ class StyopifyAudioEngine {
     });
   }
 
-  onTransitionRequest(cb: () => void) {
+  onTransitionRequest(cb: (() => boolean) | null) {
     this.transitionCallback = cb;
+  }
+
+  /**
+   * True when the standby deck already holds decodable audio for `trackId`.
+   * Used to decide whether an overlap/gapless handoff is safe; a false result
+   * simply lets the current track play to its natural end.
+   */
+  isTrackPreloaded(trackId: string): boolean {
+    if (!trackId || this.activeMode === 'youtube') return false;
+    return (
+      this.preloadedTrackId === trackId &&
+      this.preloadedUrl !== null &&
+      this.standbyEl.readyState >= 2 &&
+      !this.standbyEl.error
+    );
   }
 
   setGaplessEnabled(enabled: boolean) {
@@ -717,6 +804,15 @@ class StyopifyAudioEngine {
 
   setTransitionMode(mode: TransitionMode) {
     this.transitionMode = mode;
+  }
+
+  setPlaybackRate(rate: number) {
+    const safe = Math.max(0.5, Math.min(2.0, Number(rate) || 1));
+    this.decks[0].playbackRate = safe;
+    this.decks[1].playbackRate = safe;
+    if (this.audioConfig) {
+      this.audioConfig = { ...this.audioConfig, playbackSpeed: safe };
+    }
   }
 
   setPlaybackBehaviors(opts: {
@@ -871,7 +967,9 @@ class StyopifyAudioEngine {
   }
 
   preloadNextTrack(track: Track | null) {
-    if (!this.gaplessEnabled || this.snapshot.crossfading) return;
+    // Preloading the standby deck is side-effect free and lets the next queue item
+    // start instantly. It must never depend on the gapless flag alone.
+    if (this.snapshot.crossfading) return;
     if (!track || (track.missing && !track.streamUrl) || (track.sourceType === 'online' && !track.streamUrl)) {
       this.preloadedTrackId = null;
       this.preloadedUrl = null;
@@ -899,6 +997,40 @@ class StyopifyAudioEngine {
       this.crossfadeTimer = null;
     }
     this.mixStartedAtMs = 0;
+  }
+
+  private clearStallWatchdog() {
+    if (this.stallWatchdogTimer) {
+      clearTimeout(this.stallWatchdogTimer);
+      this.stallWatchdogTimer = null;
+    }
+  }
+
+  /**
+   * Watchdog for an active deck that stopped delivering audio (e.g. an upstream
+   * proxy stream that terminates a few seconds before the media duration). The
+   * same recording is re-resolved at the preserved playback position; the queue
+   * is never advanced and the track identity never changes.
+   */
+  private armStallWatchdog(deckIndex: number) {
+    if (deckIndex !== this.activeDeck) return;
+    this.clearStallWatchdog();
+    const trackId = this.currentTrackId;
+    if (!trackId || this.activeMode !== 'html5') return;
+    this.stallWatchdogTimer = setTimeout(() => {
+      this.stallWatchdogTimer = null;
+      if (deckIndex !== this.activeDeck || this.activeMode !== 'html5') return;
+      if (!this.currentTrackId || this.currentTrackId !== trackId) return;
+      const el = this.decks[deckIndex];
+      if (el.paused || el.readyState >= 3 || !el.getAttribute('src')) return;
+      if (this.stallRecoveryTrackId !== trackId) {
+        this.stallRecoveryTrackId = trackId;
+        this.stallRecoveryCount = 0;
+      }
+      if (this.stallRecoveryCount >= 2) return;
+      this.stallRecoveryCount += 1;
+      this.playbackErrorCallback?.(trackId, el.currentTime || this.snapshot.currentTime);
+    }, 12_000);
   }
 
   private startMixGuard() {
@@ -1044,6 +1176,9 @@ class StyopifyAudioEngine {
     }
 
     const effectiveStartSec = decision.targetPositionSec;
+    this.clearStallWatchdog();
+    this.stallRecoveryTrackId = null;
+    this.stallRecoveryCount = 0;
     const loadToken = this.loadGuard.next();
     const previousTrackId = this.currentTrackId;
     const previousTrackMeta = this.currentTrackMeta;
@@ -1152,15 +1287,16 @@ class StyopifyAudioEngine {
       !this.activeEl.paused &&
       this.activeEl.currentTime > 0.2;
 
-    const canGaplessSwap =
+    const canPreparedSwap =
       decision.allowCrossfade &&
-      this.gaplessEnabled &&
       this.preloadedTrackId === track.id &&
-      this.preloadedUrl === resolvedHref;
+      this.preloadedUrl === resolvedHref &&
+      this.standbyEl.readyState >= 1 &&
+      !this.standbyEl.error;
 
     this.clearCrossfadeTimer();
 
-    if (canOverlapCrossfade || canGaplessSwap) {
+    if (canOverlapCrossfade || canPreparedSwap) {
       const outgoingIdx = this.activeDeck;
       const incomingIdx = this.standbyDeckIndex;
       const outgoingEl = this.decks[outgoingIdx];
@@ -1185,7 +1321,7 @@ class StyopifyAudioEngine {
       this.preloadedUrl = null;
 
       this.updateSnapshot({
-        loading: !canGaplessSwap,
+        loading: !canPreparedSwap,
         error: null,
         duration: track.durationSec || (Number.isFinite(incomingEl.duration) ? incomingEl.duration : 0),
         currentTime: effectiveStartSec,
@@ -1203,6 +1339,25 @@ class StyopifyAudioEngine {
         if (!this.loadGuard.isCurrent(loadToken)) return;
 
         if (canOverlapCrossfade && this.deckGains && this.ctx) {
+          // Verify incoming deck has buffered enough audio before fading out the outgoing deck
+          if (incomingEl.readyState < 2) {
+            await new Promise<void>((resolveReady) => {
+              let settled = false;
+              const done = () => {
+                if (settled) return;
+                settled = true;
+                incomingEl.removeEventListener('canplay', done);
+                incomingEl.removeEventListener('error', done);
+                clearTimeout(readyTimer);
+                resolveReady();
+              };
+              const readyTimer = setTimeout(done, 1200);
+              incomingEl.addEventListener('canplay', done, { once: true });
+              incomingEl.addEventListener('error', done, { once: true });
+            });
+            if (!this.loadGuard.isCurrent(loadToken)) return;
+          }
+
           const now = this.ctx.currentTime;
           const outGain = this.deckGains[outgoingIdx].gain;
           const inGain = this.deckGains[incomingIdx].gain;
@@ -1253,6 +1408,8 @@ class StyopifyAudioEngine {
               crossfading: false,
               error: friendly,
             });
+          } else if (this.currentTrackId && this.playbackErrorCallback) {
+            this.playbackErrorCallback(this.currentTrackId, this.snapshot.currentTime);
           }
         }
       } else {
@@ -1385,15 +1542,13 @@ class StyopifyAudioEngine {
     } catch (err) {
       const friendly = formatFriendlyPlaybackError(err);
       if (friendly) {
-        if (this.currentTrackId && this.playbackErrorCallback) {
-          this.playbackErrorCallback(this.currentTrackId, this.snapshot.currentTime);
-          return;
-        }
         this.updateSnapshot({
           isPlaying: false,
           loading: false,
           error: friendly,
         });
+      } else if (this.currentTrackId && this.playbackErrorCallback) {
+        this.playbackErrorCallback(this.currentTrackId, this.snapshot.currentTime);
       }
     }
   }
@@ -1679,6 +1834,47 @@ class StyopifyAudioEngine {
 
   getCurrentTrackId() {
     return this.currentTrackId;
+  }
+
+  /**
+   * Compatibility shim: the newer app shell reads a live playback clock for
+   * floating lyrics / stats. Cool's engine owns the same state, so expose it.
+   */
+  getLivePlaybackClock(): {
+    currentTime: number;
+    duration: number;
+    playbackRate: number;
+    isPlaying: boolean;
+    trackId: string | null;
+  } {
+    if (this.activeMode === 'youtube') {
+      return {
+        currentTime: this.snapshot.currentTime || 0,
+        duration: this.snapshot.duration || 0,
+        playbackRate: Math.max(0.5, Math.min(2, this.audioConfig?.playbackSpeed || 1)),
+        isPlaying: this.snapshot.isPlaying,
+        trackId: this.currentTrackId,
+      };
+    }
+    const el = this.activeEl;
+    const realDur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : this.snapshot.duration;
+    return {
+      currentTime: Number.isFinite(el.currentTime) ? el.currentTime : this.snapshot.currentTime || 0,
+      duration: realDur || 0,
+      playbackRate: Math.max(0.5, Math.min(2, this.audioConfig?.playbackSpeed || 1)),
+      isPlaying: !el.paused && !el.ended,
+      trackId: this.currentTrackId,
+    };
+  }
+
+  /** Compatibility shim: Cool's engine has no crossfade-revert path. */
+  onCrossfadeRevert(cb: ((trackId: string) => void) | null): void {
+    this.crossfadeRevertCallback = cb;
+  }
+
+  /** Compatibility shim: no AutoAdvanceCoordinator in Cool's engine. */
+  resetAutoAdvanceForRepeatOne(): void {
+    // Repeat-one is enforced by the app shell; nothing to reset here.
   }
 }
 

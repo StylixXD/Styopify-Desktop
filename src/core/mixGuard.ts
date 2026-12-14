@@ -132,7 +132,8 @@ export function planAutoMixTransition(params: {
     };
   }
 
-  // Protect consecutive album tracks so intentional album transitions aren't altered
+  // Only honor explicit album boundary preservation when caller opts in for CrossMix
+  // so Crossfade mode and regular playlists do not get silently converted into abrupt cuts.
   const outAlbum = (outgoing.album || '').trim().toLowerCase();
   const inAlbum = (incoming.album || '').trim().toLowerCase();
   const sameNamedAlbum =
@@ -140,9 +141,11 @@ export function planAutoMixTransition(params: {
     outAlbum === inAlbum &&
     outAlbum !== 'single' &&
     outAlbum !== 'local library' &&
-    outAlbum !== 'downloads';
+    outAlbum !== 'downloads' &&
+    outAlbum !== 'unknown album' &&
+    outAlbum !== 'playlist';
 
-  if (params.respectAlbumBoundaries !== false && sameNamedAlbum && mode !== 'manual-crossfade') {
+  if (params.respectAlbumBoundaries !== false && sameNamedAlbum && mode === 'crossmix') {
     return {
       strategy: 'gapless',
       blendSec: 0,

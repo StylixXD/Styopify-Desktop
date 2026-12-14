@@ -22,7 +22,7 @@ export function sanitizeDisplayLabel(input: string | undefined | null, fallback 
 export function cleanOnlineTrackForDisplay(item: OnlineTrackItem): OnlineTrackItem {
   const cleanAlbum = sanitizeDisplayLabel(item.album, '');
   const cleanArtist = sanitizeDisplayLabel(item.artist, 'Unknown Artist');
-  const cleanQuality = sanitizeDisplayLabel(item.qualityLabel, item.streamable ? 'High Quality' : '');
+  const cleanQuality = sanitizeDisplayLabel(item.qualityLabel, item.streamable ? 'Stream' : '');
   return {
     ...item,
     artist: cleanArtist,

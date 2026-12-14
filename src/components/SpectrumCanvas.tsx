@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { audioEngine } from '../audio/audioEngine';
+import { renderGovernor } from '../core/renderGovernor';
 import type { VisualizerColorMode, VisualizerStyle } from '../core/types';
 
 interface SpectrumCanvasProps {
@@ -49,10 +50,15 @@ export function SpectrumCanvas({
     let active = true;
     let phase = 0;
     let lastTs = performance.now();
+    let decayRemaining = 0;
+    const prevEnergies = new Float32Array(128);
     const frameIntervalMs = quality === 'low' ? 45 : quality === 'medium' ? 24 : 0;
 
     const isPerfActive = () =>
-      disabled || document.documentElement.classList.contains('performance-mode');
+      disabled ||
+      !renderGovernor.isLive() ||
+      document.documentElement.classList.contains('performance-mode') ||
+      Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
 
     const resolveStroke = (norm: number, intensity: number): string => {
       if (colorMode === 'spectrum') {
@@ -93,6 +99,7 @@ export function SpectrumCanvas({
       // Sample normalized energy helper (supports demo preview animation when no audio is playing in Settings preview)
       const getBarEnergy = (i: number, count: number): number => {
         const norm = i / Math.max(1, count - 1);
+        let target = 0.06;
         if (freqData && livePlaying) {
           const maxBin = Math.max(1, Math.floor(freqData.length * 0.55));
           const exactBin = Math.pow(norm, 1.85) * maxBin;
@@ -100,17 +107,21 @@ export function SpectrumCanvas({
           const high = Math.min(maxBin, low + 1);
           const frac = exactBin - low;
           const raw = freqData[low] * (1 - frac) + freqData[high] * frac;
-          return Math.min(1, (raw / 255) * sensitivity * (1 + norm * 0.35));
-        }
-        if (demoMode && !perfDisabled) {
+          target = Math.min(1, (raw / 255) * sensitivity * (1 + norm * 0.35));
+        } else if (demoMode && !perfDisabled) {
           const wave =
             0.35 +
             0.3 * Math.sin(phase * 1.4 + i * 0.38) +
             0.22 * Math.cos(phase * 2.1 - i * 0.21) +
             0.13 * Math.sin(phase * 3.1 + i * 0.7);
-          return Math.max(0.08, Math.min(1, wave * sensitivity));
+          target = Math.max(0.08, Math.min(1, wave * sensitivity));
         }
-        return 0.06;
+        const prev = prevEnergies[i] || 0.06;
+        const next = livePlaying || demoMode
+          ? prev * (smoothness * 0.45) + target * (1 - smoothness * 0.45)
+          : Math.max(0.06, prev * 0.84);
+        prevEnergies[i] = next;
+        return next;
       };
 
       const count = Math.max(16, Math.min(96, bars));
@@ -240,6 +251,10 @@ export function SpectrumCanvas({
       ctx.globalAlpha = 1;
 
       if ((isPlaying || demoMode) && !perfDisabled && !document.hidden) {
+        decayRemaining = 28;
+        rafId = requestAnimationFrame(drawFrame);
+      } else if (decayRemaining > 0 && !perfDisabled && !document.hidden) {
+        decayRemaining -= 1;
         rafId = requestAnimationFrame(drawFrame);
       } else {
         rafId = null;
@@ -247,7 +262,7 @@ export function SpectrumCanvas({
     };
 
     const handleVisibility = () => {
-      if (document.hidden) {
+      if (document.hidden || !renderGovernor.isLive()) {
         if (rafId !== null) {
           cancelAnimationFrame(rafId);
           rafId = null;
@@ -258,10 +273,12 @@ export function SpectrumCanvas({
       }
     };
 
+    const unsubGovernor = renderGovernor.subscribe(() => handleVisibility());
     document.addEventListener('visibilitychange', handleVisibility);
     drawFrame(performance.now());
     return () => {
       active = false;
+      unsubGovernor();
       document.removeEventListener('visibilitychange', handleVisibility);
       if (rafId !== null) cancelAnimationFrame(rafId);
     };

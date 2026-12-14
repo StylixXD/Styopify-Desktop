@@ -500,9 +500,22 @@ test('getDiscordIpcCandidates enumerates Linux XDG/Flatpak/Snap and Windows name
   assert.equal(win[9], '\\\\?\\pipe\\discord-ipc-9');
 });
 
+function createTestIpcEndpoint(prefix: string): { socketPath: string; cleanup: () => void } {
+  if (process.platform === 'win32') {
+    return {
+      socketPath: `\\\\.\\pipe\\${prefix}-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+      cleanup: () => {},
+    };
+  }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}-`));
+  return {
+    socketPath: path.join(tmpDir, 'discord-ipc-0'),
+    cleanup: () => fs.rmSync(tmpDir, { recursive: true, force: true }),
+  };
+}
+
 test('LocalDiscordRpcClient completes real Unix socket handshake READY and SET_ACTIVITY, and clears cleanly', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'styopify-discord-ipc-'));
-  const socketPath = path.join(tmpDir, 'discord-ipc-0');
+  const { socketPath, cleanup } = createTestIpcEndpoint('styopify-discord-ipc');
   const receivedFrames: Array<{ opcode: number; payload: Record<string, unknown> }> = [];
 
   const server = net.createServer((conn) => {
@@ -586,7 +599,7 @@ test('LocalDiscordRpcClient completes real Unix socket handshake READY and SET_A
   } finally {
     client.disconnect();
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    cleanup();
   }
 });
 
@@ -604,8 +617,7 @@ test('LocalDiscordRpcClient detects SET_ACTIVITY schema errors, falls back when 
   assert.ok((shortRendered.largeImageText || '').length >= 2);
   assert.equal(shortRendered.largeImageKey, STYOPIFY_DISCORD_LOGO_URL);
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'styopify-discord-fallback-'));
-  const socketPath = path.join(tmpDir, 'discord-ipc-0');
+  const { socketPath, cleanup } = createTestIpcEndpoint('styopify-discord-fallback');
   const activitiesSent: Array<Record<string, unknown>> = [];
 
   const server = net.createServer((conn) => {
@@ -661,7 +673,7 @@ test('LocalDiscordRpcClient detects SET_ACTIVITY schema errors, falls back when 
   } finally {
     client.disconnect();
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    cleanup();
   }
 });
 

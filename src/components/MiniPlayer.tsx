@@ -139,7 +139,7 @@ export function MiniPlayer({
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerUp}
-      className="fixed z-40 w-[312px] max-w-[calc(100vw-24px)] styopify-card styopify-glass shadow-2xl overflow-hidden select-none cursor-grab active:cursor-grabbing"
+      className="fixed z-40 w-[312px] max-w-[calc(100vw-24px)] styopify-card-float styopify-glass shadow-2xl overflow-hidden select-none cursor-grab active:cursor-grabbing"
       style={{ left: `${pos.x}px`, top: `${pos.y}px` }}
     >
       {/* Subtle Drag Header Bar */}

@@ -262,3 +262,11 @@ test('scoreTitleArtistMatch rejects acoustic/live covers, 10-minute bootleg loop
   assert.ok(tenMinuteLoop < 55, `Expected 600s bootleg loop for 158s song < 55, got ${tenMinuteLoop}`);
   assert.ok(shortArtistSubstr < 55, `Expected short artist substring "ar" rejected (< 55), got ${shortArtistSubstr}`);
 });
+
+test('scoreTitleArtistMatch keeps non-Latin titles and artists matchable', () => {
+  const japanese = scoreTitleArtistMatch('夜に駆ける', 'YOASOBI', '夜に駆ける', 'YOASOBI', 262, 262);
+  assert.ok(japanese >= 100, `Expected exact Japanese match >= 100, got ${japanese}`);
+
+  const cyrillic = scoreTitleArtistMatch('Кукушка', 'Кино', 'Кукушка', 'Кино', 300, 300);
+  assert.ok(cyrillic >= 100, `Expected exact Cyrillic match >= 100, got ${cyrillic}`);
+});

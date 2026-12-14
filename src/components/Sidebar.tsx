@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
   AudioLines,
-  Disc3,
   Download,
   FolderOpen,
   Heart,
@@ -9,12 +8,12 @@ import {
   Home,
   Link2,
   ListMusic,
-  Mic2,
   Music2,
   Palette,
   PanelLeftClose,
   PanelLeftOpen,
   PanelTop,
+  Podcast,
   Puzzle,
   Search,
   Settings,
@@ -91,6 +90,7 @@ export function Sidebar({
       title: 'Discover',
       items: [
         { id: 'home', label: 'Home', icon: Home },
+        { id: 'podcasts', label: 'Podcasts', icon: Podcast },
         { id: 'search', label: 'Search', icon: Search },
         {
           id: 'downloads',
@@ -105,8 +105,6 @@ export function Sidebar({
       title: 'Library',
       items: [
         { id: 'songs', label: 'Songs', icon: Music2, count: trackCount },
-        { id: 'albums', label: 'Albums', icon: Disc3 },
-        { id: 'artists', label: 'Artists', icon: Mic2 },
         { id: 'playlists', label: 'Playlists', icon: ListMusic, count: playlistCount },
         { id: 'liked', label: 'Liked Music', icon: Heart, count: likedCount },
         { id: 'history', label: 'History & Stats', icon: History },
@@ -134,8 +132,8 @@ export function Sidebar({
   return (
     <aside
       aria-label="Primary Navigation"
-      className={`shrink-0 h-full flex flex-col border-r border-[var(--styopify-border)] bg-[var(--styopify-surface)] styopify-transition ${
-        compact ? 'w-[68px]' : 'w-[244px]'
+      className={`styopify-sidebar shrink-0 h-full flex flex-col border-r border-[var(--styopify-border)] bg-[var(--styopify-surface)] styopify-transition ${
+        compact ? 'w-[68px]' : 'w-[220px] xl:w-[236px]'
       }`}
     >
       {/* Brand Lockup + Collapse Rail Toggle */}
@@ -218,11 +216,11 @@ export function Sidebar({
       )}
 
       {/* Navigation Sections */}
-      <nav className="flex-1 overflow-y-auto px-2 pb-3 space-y-3">
+      <nav className="flex-1 overflow-y-auto px-2 pb-3 space-y-2">
         {groups.map((group) => (
           <div key={group.title}>
             {!compact && (
-              <div className="px-2.5 pb-1 text-[11px] font-medium text-[var(--styopify-text-muted)] tracking-wide">
+              <div className="px-2.5 pb-0.5 text-[11px] font-medium text-[var(--styopify-text-muted)] tracking-wide">
                 {group.title}
               </div>
             )}
@@ -239,7 +237,7 @@ export function Sidebar({
                       aria-current={active ? 'page' : undefined}
                       aria-label={item.label}
                       className={`w-full flex items-center ${
-                        compact ? 'justify-center px-2 py-2 relative' : 'justify-between px-2.5 py-1.5'
+                        compact ? 'justify-center px-2 py-1.5 relative' : 'justify-between px-2.5 py-1'
                       } text-[13px] font-medium styopify-transition focus-visible:outline-2 focus-visible:outline-[var(--styopify-accent)] ${
                         active
                           ? 'text-[var(--styopify-text)] bg-[var(--styopify-accent-soft)]'

@@ -72,7 +72,7 @@ export function DesktopTrayMenu({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-lg styopify-card bg-[var(--styopify-surface)] shadow-2xl overflow-hidden styopify-page-enter"
+        className="w-full max-w-lg styopify-card-float bg-[var(--styopify-surface)] shadow-2xl overflow-hidden styopify-page-enter"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}

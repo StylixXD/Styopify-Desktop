@@ -16,9 +16,9 @@ export function TrackArtwork({
   className = 'w-12 h-12',
   iconSize = 20,
 }: TrackArtworkProps) {
-  const [failed, setFailed] = useState(false);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
 
-  if (!src || failed) {
+  if (!src || failedSrc === src) {
     return (
       <div
         className={`relative overflow-hidden flex items-center justify-center shrink-0 ${className}`}
@@ -44,7 +44,7 @@ export function TrackArtwork({
         loading="lazy"
         decoding="async"
         referrerPolicy="no-referrer"
-        onError={() => setFailed(true)}
+        onError={() => setFailedSrc(src)}
         className="w-full h-full object-cover scale-[1.03]"
       />
     </div>

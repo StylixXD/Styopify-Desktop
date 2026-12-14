@@ -2,9 +2,11 @@ import express from 'express';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import multer from 'multer';
 import {
   ARTWORK_CACHE_DIR,
+  clearPersistentLyricsCache,
   DATA_DIR,
   findExistingTrackForImport,
   generateId,
@@ -12,20 +14,34 @@ import {
   getAllPlaylists,
   getAllTracks,
   getAudioPresets,
+  getContinueListeningEpisodes,
   getDb,
+  getDownloadedPodcastEpisodes,
+  getFollowedLatestEpisodes,
   getIntegrations,
   getListeningStats,
   getModules,
   getPlaybackState,
+  getPodcastEpisodeById,
+  getPodcastShowByFeedUrl,
+  getPodcastShowById,
+  getPodcastShowDetail,
+  getPodcastShows,
   getScrobbleQueueStats,
   getSettings,
+  getStatsPlayLog,
   getWatchedFolders,
   importPlaylistItemsTransactional,
   LIBRARY_ROOT,
   mapTrackRow,
+  PODCAST_DOWNLOADS_DIR,
   rebuildTrackFts,
   savePlaybackState,
+  savePodcastEpisodeProgress,
   saveSettingsPatch,
+  setPodcastDownloadState,
+  setPodcastShowFollow,
+  upsertPodcastShowAndEpisodes,
 } from './src/server/db';
 import {
   cancelActiveScan,
@@ -46,10 +62,18 @@ import {
   rankOnlineAutoRadioCandidates,
 } from './src/core/autoRadio';
 import { buildLocalTasteProfile } from './src/core/localTasteEngine';
+import { buildTasteSeedQueries, deduplicateDiscoverSections } from './src/core/homeDiscoverEngine';
 import {
+  formatRetryDelayMs,
   isStreamUrlExpired,
   redactSensitiveUrl,
 } from './src/core/errorHandling';
+import {
+  buildContinuationRangeHeader,
+  evaluateTransferCompletion,
+  evaluateUpstreamStreamHeaders,
+} from './src/core/streamIntegrity';
+import { executeIntegrityStreamTransfer } from './src/server/streamProxyHelper';
 import {
   cancelOrDeleteDownloadJob,
   enqueueDownloadJobDetailed,
@@ -57,12 +81,14 @@ import {
 } from './src/server/downloadManager';
 import crypto from 'node:crypto';
 import {
+  ARTWORK_CDN_HOSTS,
   auditModulePermissions,
   escapeHtmlScriptJson,
   isPathConfined,
   isSameOriginRequest,
   MEDIA_STREAM_HOSTS,
   stripSecretsDeep,
+  UPSTREAM_PROVIDER_HOSTS,
   validateSafeExternalUrl,
 } from './src/core/securityLogic';
 import { cleanOnlineTrackForDisplay, mergeUnifiedOnlineResults, sanitizeDisplayLabel } from './src/core/unifiedSearchLogic';
@@ -73,6 +99,7 @@ import {
   DEFAULT_SETTINGS,
   type AppSettings,
   type BackupSummary,
+  type DiscoverSection,
   type RichPresenceState,
 } from './src/core/types';
 import {
@@ -83,6 +110,7 @@ import {
   searchYtMusic,
 } from './src/server/providers/innertube';
 import {
+  fetchJioSaavnCatalogSections,
   fetchJioSaavnTrending,
   searchJioSaavn,
 } from './src/server/providers/jiosaavn';
@@ -94,9 +122,26 @@ import {
   getLyricsCacheStats,
   translateLyricsLines,
 } from './src/server/providers/lyricsProviders';
+import {
+  downloadPodcastEpisodeFile,
+  fetchAndParsePodcastFeed,
+  fetchApplePodcastTopByGenre,
+  openSafePodcastAudioStream,
+  PODCAST_GENRE_CATEGORIES,
+  searchApplePodcastDirectory,
+  searchYtMusicPodcastsFallback,
+} from './src/server/providers/podcasts';
 import { discordRpcClient, renderDiscordActivity } from './src/server/providers/discordRpc';
+import {
+  getPodcastDiscoveryHome,
+  searchPodcastShows,
+} from './src/server/providers/podcastDiscovery';
 import { getMoodById, MOOD_AND_MOMENTS } from './src/core/moodCatalog';
-import { classifyRecordingVersion, rankRecordingCandidates } from './src/core/recordingMatcher';
+import {
+  classifyRecordingVersion,
+  isStudioCompatibleVersion,
+  rankRecordingCandidates,
+} from './src/core/recordingMatcher';
 import {
   getCachedHealthResults,
   runLiveHealthProbes,
@@ -117,6 +162,8 @@ import {
 import {
   detectSpotdlTools,
   downloadSpotdlTrackToLibrary,
+  fetchMediaWithSafeRedirects,
+  invalidateResolvedPlayableCache,
   resolveSpotdlInput,
   resolveSpotdlPlayableStream,
   resolveTrackOriginalArtwork,
@@ -126,6 +173,8 @@ import {
   markMonochromeRateLimited,
 } from './src/server/providers/monochrome';
 import { findBestSoundCloudStream } from './src/server/providers/soundcloud';
+import { probeYouTubeAccountSession } from './src/server/providers/innertube';
+import { prewarmProviderConnections, streamUpstreamWithSafeRedirects } from './src/server/httpPool';
 import {
   clearYouTubeCookies,
   getYouTubeCookiesStatus,
@@ -136,11 +185,28 @@ const PORT = 3000;
 const STREAM_CACHE_DIR = path.join(DATA_DIR, 'stream-cache');
 fs.mkdirSync(STREAM_CACHE_DIR, { recursive: true });
 
+function resolveAppVersion(): string {
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    for (const candidate of [path.join(here, 'package.json'), path.join(here, '..', 'package.json'), path.join(process.cwd(), 'package.json')]) {
+      if (fs.existsSync(candidate)) {
+        const parsed = JSON.parse(fs.readFileSync(candidate, 'utf8')) as { version?: string };
+        if (parsed.version) return parsed.version;
+      }
+    }
+  } catch {
+    // ignore read errors
+  }
+  return '1.2.1';
+}
+const APP_VERSION = resolveAppVersion();
+
 interface ProxyFallbackSource {
   url: string;
   mimeType: string;
   userAgent?: string;
   isHls?: boolean;
+  requiresOriginHeaders?: boolean;
 }
 
 interface StreamProxyEntry {
@@ -148,9 +214,21 @@ interface StreamProxyEntry {
   mimeType: string;
   transcodeKbps?: 320 | 246;
   userAgent?: string;
+  requiresOriginHeaders?: boolean;
   isHls?: boolean;
   fallbackSources?: ProxyFallbackSource[];
-  trackHint?: { title?: string; artist?: string; durationSec?: number };
+  trackHint?: {
+    title?: string;
+    artist?: string;
+    durationSec?: number;
+    videoId?: string;
+    encryptedMediaUrl?: string;
+    provider?: string;
+  };
+  headBuffer?: Buffer;
+  headTotalSize?: number;
+  headContentType?: string;
+  headPromise?: Promise<void>;
   expiresAt: number;
 }
 
@@ -162,13 +240,18 @@ interface ActiveProgressiveCache {
   totalSize: number; // 0 if unknown (e.g. HLS live remux)
   bytesWritten: number;
   done: boolean;
+  activeReaders: number;
+  pendingFinalize?: () => void;
   error: Error | null;
   emitter: EventEmitter;
   headersReady: Promise<void>;
 }
 
 const streamProxyTokens = new Map<string, StreamProxyEntry>();
+const resolvedProxyTokenByCacheKey = new Map<string, { token: string; upstreamUrl: string; expiresAt: number }>();
 const activeProgressiveCaches = new Map<string, ActiveProgressiveCache>();
+const MAX_HEAD_BUFFERS = 24;
+const headBufferTokensOrder: string[] = [];
 
 function pruneStreamCache(maxBytes = 250 * 1024 * 1024, maxFiles = 30) {
   try {
@@ -228,7 +311,8 @@ function startProgressiveCacheDownload(
   url: string,
   fallbackMime: string,
   userAgent: string,
-  isHls = false
+  isHls = false,
+  requiresOriginHeaders = false
 ): ActiveProgressiveCache {
   const existing = activeProgressiveCaches.get(url);
   if (existing) return existing;
@@ -257,6 +341,7 @@ function startProgressiveCacheDownload(
     totalSize: 0,
     bytesWritten: 0,
     done: false,
+    activeReaders: 0,
     error: null,
     emitter,
     headersReady,
@@ -264,7 +349,20 @@ function startProgressiveCacheDownload(
 
   activeProgressiveCaches.set(url, dl);
 
+  const finalizeCacheFiles = () => {
+    try {
+      if (fs.existsSync(tmpPath)) {
+        fs.renameSync(tmpPath, filePath);
+      }
+      fs.writeFileSync(metaPath, JSON.stringify({ mimeType: dl.mimeType, size: dl.totalSize }), 'utf8');
+      pruneStreamCache();
+    } catch {
+      // If a Windows reader just closed asynchronously, keep serving gracefully without failing playback
+    }
+  };
+
   const cleanupTmp = () => {
+    if (dl.activeReaders > 0) return;
     try {
       if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
     } catch {
@@ -273,177 +371,236 @@ function startProgressiveCacheDownload(
   };
 
   if (isHls || url.includes('.m3u8')) {
-    const out = fs.createWriteStream(tmpPath);
-    let headersResolved = false;
-    const ff = spawn(
-      'ffmpeg',
-      [
-        '-hide_banner',
-        '-loglevel',
-        'error',
-        '-user_agent',
-        userAgent,
-        '-i',
-        url,
-        '-vn',
-        '-c:a',
-        'libmp3lame',
-        '-b:a',
-        '256k',
-        '-f',
-        'mp3',
-        'pipe:1',
-      ],
-      { shell: false }
-    );
+    void (async () => {
+      const ffRuntime = await detectFfmpegRuntime();
+      if (!ffRuntime.available || !ffRuntime.ffmpegPath) {
+        const err = new Error('FFMPEG_MISSING: FFmpeg executable not found for HLS playback.');
+        dl.error = err;
+        dl.done = true;
+        cleanupTmp();
+        activeProgressiveCaches.delete(url);
+        rejectHeaders(err);
+        emitter.emit('progress');
+        return;
+      }
 
-    const firstByteTimer = setTimeout(() => {
-      if (!headersResolved) {
-        if (!ff.killed) ff.kill('SIGKILL');
-        const err = new Error('HLS_FIRST_BYTE_TIMEOUT');
+      const out = fs.createWriteStream(tmpPath);
+      let headersResolved = false;
+      const ffArgs = ['-hide_banner', '-loglevel', 'error', '-user_agent', userAgent];
+      if (/googlevideo\.com/i.test(url) && requiresOriginHeaders) {
+        ffArgs.push('-headers', 'Origin: https://www.youtube.com\r\nReferer: https://www.youtube.com/\r\n');
+      }
+      ffArgs.push('-i', url, '-vn', '-c:a', 'libmp3lame', '-b:a', '256k', '-f', 'mp3', 'pipe:1');
+
+      const ff = spawn(ffRuntime.ffmpegPath, ffArgs, { shell: false });
+
+      const firstByteTimer = setTimeout(() => {
+        if (!headersResolved) {
+          if (!ff.killed) ff.kill('SIGKILL');
+          const err = new Error('HLS_FIRST_BYTE_TIMEOUT');
+          dl.error = err;
+          dl.done = true;
+          out.destroy();
+          cleanupTmp();
+          activeProgressiveCaches.delete(url);
+          rejectHeaders(err);
+          emitter.emit('progress');
+        }
+      }, 15000);
+
+      ff.stdout.on('data', (chunk: Buffer) => {
+        out.write(chunk, () => {
+          dl.bytesWritten += chunk.length;
+          if (!headersResolved && dl.bytesWritten >= 4096) {
+            headersResolved = true;
+            clearTimeout(firstByteTimer);
+            resolveHeaders();
+          }
+          emitter.emit('progress');
+        });
+      });
+
+      ff.on('error', (err) => {
+        clearTimeout(firstByteTimer);
         dl.error = err;
         dl.done = true;
         out.destroy();
         cleanupTmp();
         activeProgressiveCaches.delete(url);
-        rejectHeaders(err);
-        emitter.emit('progress');
-      }
-    }, 15000);
-
-    ff.stdout.on('data', (chunk: Buffer) => {
-      out.write(chunk, () => {
-        dl.bytesWritten += chunk.length;
-        if (!headersResolved && dl.bytesWritten >= 4096) {
-          headersResolved = true;
-          clearTimeout(firstByteTimer);
-          resolveHeaders();
-        }
+        if (!headersResolved) rejectHeaders(err);
         emitter.emit('progress');
       });
-    });
 
-    ff.on('error', (err) => {
-      clearTimeout(firstByteTimer);
-      dl.error = err;
-      dl.done = true;
-      out.destroy();
-      cleanupTmp();
-      activeProgressiveCaches.delete(url);
-      if (!headersResolved) rejectHeaders(err);
-      emitter.emit('progress');
-    });
-
-    ff.on('close', (code) => {
-      clearTimeout(firstByteTimer);
-      out.end(() => {
-        if (code === 0 && fs.existsSync(tmpPath) && fs.statSync(tmpPath).size > 2048) {
-          const st = fs.statSync(tmpPath);
-          dl.totalSize = st.size;
-          dl.bytesWritten = st.size;
-          try {
-            fs.renameSync(tmpPath, filePath);
-            fs.writeFileSync(metaPath, JSON.stringify({ mimeType: 'audio/mpeg', size: st.size }), 'utf8');
-            pruneStreamCache();
-          } catch {
-            // ignore
+      ff.on('close', (code) => {
+        clearTimeout(firstByteTimer);
+        out.end(() => {
+          if (code === 0 && fs.existsSync(tmpPath) && fs.statSync(tmpPath).size > 2048) {
+            const st = fs.statSync(tmpPath);
+            dl.totalSize = st.size;
+            dl.bytesWritten = st.size;
+            try {
+              fs.renameSync(tmpPath, filePath);
+              fs.writeFileSync(metaPath, JSON.stringify({ mimeType: 'audio/mpeg', size: st.size }), 'utf8');
+              pruneStreamCache();
+            } catch {
+              // ignore
+            }
+            dl.done = true;
+            if (!headersResolved) {
+              headersResolved = true;
+              resolveHeaders();
+            }
+            activeProgressiveCaches.delete(url);
+            emitter.emit('progress');
+          } else {
+            const err = new Error(`HLS_EXIT_${code}`);
+            dl.error = err;
+            dl.done = true;
+            cleanupTmp();
+            activeProgressiveCaches.delete(url);
+            if (!headersResolved) rejectHeaders(err);
+            emitter.emit('progress');
           }
-          dl.done = true;
-          if (!headersResolved) {
-            headersResolved = true;
-            resolveHeaders();
-          }
-          activeProgressiveCaches.delete(url);
-          emitter.emit('progress');
-        } else {
-          const err = new Error(`HLS_EXIT_${code}`);
-          dl.error = err;
-          dl.done = true;
-          cleanupTmp();
-          activeProgressiveCaches.delete(url);
-          if (!headersResolved) rejectHeaders(err);
-          emitter.emit('progress');
-        }
+        });
       });
-    });
+    })();
 
     return dl;
   }
 
-  // Direct HTTP progressive stream-through with 15s connect/first-byte timeout ONLY (no whole-file timeout!)
+  // Pooled HTTP progressive stream-through with safe manual redirects and fast 429 failover
   void (async () => {
-    const connectController = new AbortController();
-    const connectTimer = setTimeout(() => connectController.abort(), 15000);
     let headersResolved = false;
     let out: fs.WriteStream | null = null;
     try {
-      let res = await fetch(url, {
-        headers: { 'User-Agent': userAgent },
-        signal: connectController.signal,
+      const upstream = await streamUpstreamWithSafeRedirects({
+        url,
+        userAgent,
+        requiresOriginHeaders,
+        timeoutMs: 7_500,
       });
-      if (res.status === 429) {
-        clearTimeout(connectTimer);
-        const retryAfterSec = Number.parseFloat(res.headers.get('retry-after') || '');
-        const waitMs = Number.isFinite(retryAfterSec)
-          ? Math.max(1200, Math.min(4500, Math.round(retryAfterSec * 1000)))
-          : 2500;
-        await new Promise((r) => setTimeout(r, waitMs));
-        const retryController = new AbortController();
-        const retryTimer = setTimeout(() => retryController.abort(), 15000);
-        try {
-          res = await fetch(url, {
-            headers: { 'User-Agent': userAgent },
-            signal: retryController.signal,
-          });
-        } finally {
-          clearTimeout(retryTimer);
-        }
-      } else {
-        clearTimeout(connectTimer);
-      }
 
-      if (res.status === 429) {
+      if (upstream.status === 429) {
+        upstream.stream.resume();
         if (url.includes('tracks.monochrome.st')) {
-          markMonochromeRateLimited(8_000);
+          markMonochromeRateLimited(12_000);
         }
         throw new Error('HTTP_429');
       }
-      if (!res.ok) {
-        throw new Error(`HTTP_${res.status}`);
+      if (upstream.status < 200 || upstream.status >= 300) {
+        upstream.stream.resume();
+        throw new Error(`HTTP_${upstream.status}`);
       }
-      const rawCt = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-      if (rawCt.includes('text/html') || rawCt.includes('application/json') || rawCt.includes('text/plain')) {
+      const rawCt = (upstream.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+      if (
+        rawCt.includes('text/html') ||
+        rawCt.includes('application/json') ||
+        rawCt.includes('text/plain') ||
+        rawCt.includes('xml')
+      ) {
+        upstream.stream.resume();
         throw new Error('NON_AUDIO_CONTENT');
       }
-      const totalLen = Number.parseInt(res.headers.get('content-length') || '0', 10);
+      const totalLen = Number.parseInt(upstream.headers['content-length'] || '0', 10);
       dl.totalSize = Number.isFinite(totalLen) && totalLen > 0 ? totalLen : 0;
 
-      if (!res.body) throw new Error('EMPTY_BODY');
       out = fs.createWriteStream(tmpPath);
-      const reader = res.body.getReader();
       let headBuf: Buffer | null = null;
       const isGenericBinary = !rawCt || rawCt === 'application/octet-stream' || rawCt === 'binary/octet-stream';
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        const chunk = Buffer.from(value);
-        if (!headBuf) {
-          headBuf = chunk.subarray(0, 32);
-          dl.mimeType = detectAudioMimeFromMagic(headBuf, isGenericBinary ? fallbackMime : rawCt);
-        }
-        await new Promise<void>((resolve, reject) => {
-          out!.write(chunk, (err) => {
-            if (err) reject(err);
-            else resolve();
+      let downloadedBytes = 0;
+      let expectedTotalBytes: number | null = totalLen > 0 ? totalLen : null;
+      const supportsByteRanges = (upstream.headers['accept-ranges'] || '').toLowerCase().includes('bytes');
+      const candUaForResume = userAgent;
+
+      const pumpStreamLeg = (legStream: NodeJS.ReadableStream, skipMagicCheck: boolean) =>
+        new Promise<{ errored: boolean }>((resolveStream, rejectStream) => {
+          let headBuf: Buffer | null = skipMagicCheck ? Buffer.alloc(1) : null;
+          let writingDone = true;
+          const finish = (errored: boolean) => {
+            legStream.removeAllListeners();
+            resolveStream({ errored });
+          };
+          legStream.on('data', (chunk: Buffer) => {
+            if (!headBuf) {
+              headBuf = chunk.subarray(0, 64);
+              const magicText = headBuf.toString('utf8').trimStart().toLowerCase();
+              if (magicText.startsWith('<!doctype') || magicText.startsWith('<html') || magicText.startsWith('<mpd') || magicText.startsWith('<?xml')) {
+                upstream.abort();
+                rejectStream(new Error('NON_AUDIO_MAGIC'));
+                return;
+              }
+              dl.mimeType = detectAudioMimeFromMagic(headBuf, isGenericBinary ? fallbackMime : rawCt);
+            }
+            const remaining =
+              expectedTotalBytes !== null ? Math.max(0, expectedTotalBytes - downloadedBytes) : chunk.length;
+            const slice = expectedTotalBytes !== null && chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+            if (slice.length === 0) return;
+
+            writingDone = out!.write(slice);
+            if (!writingDone) {
+              legStream.pause();
+              out!.once('drain', () => {
+                writingDone = true;
+                legStream.resume();
+              });
+            }
+            downloadedBytes += slice.length;
+            dl.bytesWritten = downloadedBytes;
+            if (!headersResolved && dl.bytesWritten >= 1024) {
+              headersResolved = true;
+              resolveHeaders();
+            }
+            emitter.emit('progress');
           });
+          legStream.on('end', () => finish(false));
+          legStream.on('error', () => finish(true));
         });
-        dl.bytesWritten += chunk.length;
-        if (!headersResolved && dl.bytesWritten >= 1024) {
-          headersResolved = true;
-          resolveHeaders();
+
+      const firstLeg = await pumpStreamLeg(upstream.stream, false);
+      let transferErrored = firstLeg.errored;
+
+      // Resume missing range into progressive cache instead of persisting truncated audio
+      for (
+        let resumeIdx = 0;
+        resumeIdx < 2 &&
+        supportsByteRanges &&
+        expectedTotalBytes !== null &&
+        downloadedBytes < expectedTotalBytes;
+        resumeIdx++
+      ) {
+        const rangeHdr = buildContinuationRangeHeader(downloadedBytes, expectedTotalBytes - 1);
+        const cont = await streamUpstreamWithSafeRedirects({
+          url,
+          userAgent: candUaForResume,
+          requiresOriginHeaders,
+          rangeHeader: rangeHdr,
+          timeoutMs: 7_500,
+        });
+        const contEval = evaluateUpstreamStreamHeaders({
+          status: cont.status,
+          headers: cont.headers,
+          requestedRange: rangeHdr,
+          requestedOffset: downloadedBytes,
+          fallbackMime,
+        });
+        if (!contEval.ok || contEval.status !== 206) {
+          cont.stream.resume();
+          transferErrored = true;
+          break;
         }
-        emitter.emit('progress');
+        const leg = await pumpStreamLeg(cont.stream, true);
+        transferErrored = leg.errored;
+        if (transferErrored) break;
+      }
+
+      const completion = evaluateTransferCompletion({
+        expectedBytes: expectedTotalBytes,
+        bytesReceived: downloadedBytes,
+        upstreamErrored: transferErrored,
+      });
+      if (!completion.complete) {
+        throw new Error(`UPSTREAM_PREMATURE_EOF: ${completion.reason} (${downloadedBytes}/${expectedTotalBytes ?? '?'})`);
       }
 
       await new Promise<void>((resolve, reject) => {
@@ -457,9 +614,12 @@ function startProgressiveCacheDownload(
       }
       dl.totalSize = st.size;
       dl.bytesWritten = st.size;
-      fs.renameSync(tmpPath, filePath);
-      fs.writeFileSync(metaPath, JSON.stringify({ mimeType: dl.mimeType, size: st.size }), 'utf8');
-      pruneStreamCache();
+      // Avoid Windows EBUSY rename errors while serveProgressiveDownload still holds an open fd on tmpPath
+      if (dl.activeReaders === 0) {
+        finalizeCacheFiles();
+      } else {
+        dl.pendingFinalize = finalizeCacheFiles;
+      }
       dl.done = true;
       if (!headersResolved) {
         headersResolved = true;
@@ -468,7 +628,6 @@ function startProgressiveCacheDownload(
       activeProgressiveCaches.delete(url);
       emitter.emit('progress');
     } catch (err) {
-      clearTimeout(connectTimer);
       out?.destroy();
       cleanupTmp();
       const errorObj = err instanceof Error ? err : new Error(String(err));
@@ -541,6 +700,7 @@ async function serveProgressiveDownload(
     }
   };
 
+  dl.activeReaders += 1;
   let fd = openReadFd();
   try {
     while (!closed && pos <= end) {
@@ -592,12 +752,18 @@ async function serveProgressiveDownload(
       });
     }
   } finally {
+    dl.activeReaders = Math.max(0, dl.activeReaders - 1);
     if (fd !== null) {
       try {
         fs.closeSync(fd);
       } catch {
         // ignore
       }
+    }
+    if (dl.activeReaders === 0 && dl.pendingFinalize) {
+      const fn = dl.pendingFinalize;
+      dl.pendingFinalize = undefined;
+      fn();
     }
     if (!res.writableEnded) {
       res.end();
@@ -636,32 +802,151 @@ function serveCachedAudioFile(
   fs.createReadStream(cached.filePath).pipe(res);
 }
 
+function warmProxyHeadBuffer(token: string): void {
+  const entry = streamProxyTokens.get(token);
+  if (
+    !entry ||
+    entry.headBuffer ||
+    entry.headPromise ||
+    entry.isHls ||
+    entry.transcodeKbps ||
+    entry.url.includes('.m3u8') ||
+    entry.url.includes('tracks.monochrome.st')
+  ) {
+    return;
+  }
+  const check = validateSafeExternalUrl(entry.url, MEDIA_STREAM_HOSTS);
+  if (!check.ok || isStreamUrlExpired(entry.url, 30)) return;
+
+  const p = (async () => {
+    try {
+      const upstream = await streamUpstreamWithSafeRedirects({
+        url: entry.url,
+        userAgent: entry.userAgent,
+        requiresOriginHeaders: entry.requiresOriginHeaders,
+        rangeHeader: 'bytes=0-262143',
+        timeoutMs: 4500,
+      });
+      if (upstream.status !== 206) {
+        upstream.stream.resume();
+        return;
+      }
+      const rawCt = (upstream.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+      if (rawCt.includes('text/html') || rawCt.includes('application/json') || rawCt.includes('xml')) {
+        upstream.stream.resume();
+        return;
+      }
+      const crMatch = /bytes\s+0-(\d+)\/(\d+)/i.exec(upstream.headers['content-range'] || '');
+      if (!crMatch) {
+        upstream.stream.resume();
+        return;
+      }
+      const totalSize = Number.parseInt(crMatch[2], 10);
+      if (!Number.isFinite(totalSize) || totalSize < 1024) {
+        upstream.stream.resume();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      let totalRead = 0;
+      await new Promise<void>((resolveRead) => {
+        upstream.stream.on('data', (chunk: Buffer) => {
+          if (totalRead < 262144) {
+            chunks.push(chunk);
+            totalRead += chunk.length;
+          }
+          if (totalRead >= 262144) {
+            upstream.abort();
+            resolveRead();
+          }
+        });
+        upstream.stream.on('end', resolveRead);
+        upstream.stream.on('close', resolveRead);
+        upstream.stream.on('error', resolveRead);
+      });
+      const buf = Buffer.concat(chunks);
+      if (buf.length < 1024) return;
+      entry.headBuffer = buf;
+      entry.headTotalSize = totalSize;
+      entry.headContentType =
+        !rawCt || rawCt === 'application/octet-stream' || rawCt === 'binary/octet-stream'
+          ? entry.mimeType || 'audio/mp4'
+          : rawCt;
+      headBufferTokensOrder.push(token);
+      while (headBufferTokensOrder.length > MAX_HEAD_BUFFERS) {
+        const oldestTok = headBufferTokensOrder.shift();
+        if (oldestTok && oldestTok !== token) {
+          const oldEntry = streamProxyTokens.get(oldestTok);
+          if (oldEntry) oldEntry.headBuffer = undefined;
+        }
+      }
+    } catch {
+      // Leave headBuffer undefined cleanly so normal proxy request handles it
+    }
+  })().finally(() => {
+    entry.headPromise = undefined;
+  });
+
+  entry.headPromise = p;
+}
+
 function registerProxyStream(
   url: string,
   mimeType = 'audio/mp4',
   transcodeKbps?: 320 | 246,
   userAgent?: string,
   options?: {
+    requiresOriginHeaders?: boolean;
     isHls?: boolean;
     fallbackSources?: ProxyFallbackSource[];
-    trackHint?: { title?: string; artist?: string; durationSec?: number };
+    reuseKey?: string;
+    bypassCache?: boolean;
+    trackHint?: {
+      title?: string;
+      artist?: string;
+      durationSec?: number;
+      videoId?: string;
+      encryptedMediaUrl?: string;
+      provider?: string;
+    };
   }
 ): string {
   const now = Date.now();
   for (const [k, v] of streamProxyTokens.entries()) {
     if (v.expiresAt < now) streamProxyTokens.delete(k);
   }
+  if (!options?.bypassCache && options?.reuseKey) {
+    const existing = resolvedProxyTokenByCacheKey.get(options.reuseKey);
+    if (
+      existing &&
+      existing.upstreamUrl === url &&
+      existing.expiresAt > now + 60_000 &&
+      streamProxyTokens.has(existing.token)
+    ) {
+      warmProxyHeadBuffer(existing.token);
+      return `/api/providers/stream-proxy?token=${existing.token}`;
+    }
+  }
   const token = crypto.randomBytes(16).toString('hex');
+  const expiresAt = now + 2 * 60 * 60 * 1000;
   streamProxyTokens.set(token, {
     url,
     mimeType,
     transcodeKbps,
     userAgent,
+    requiresOriginHeaders: options?.requiresOriginHeaders,
     isHls: options?.isHls,
     fallbackSources: options?.fallbackSources,
     trackHint: options?.trackHint,
-    expiresAt: now + 2 * 60 * 60 * 1000,
+    expiresAt,
   });
+  if (options?.reuseKey) {
+    if (resolvedProxyTokenByCacheKey.size >= 160) {
+      const oldestKey = resolvedProxyTokenByCacheKey.keys().next().value;
+      if (oldestKey) resolvedProxyTokenByCacheKey.delete(oldestKey);
+    }
+    resolvedProxyTokenByCacheKey.set(options.reuseKey, { token, upstreamUrl: url, expiresAt });
+  }
+  warmProxyHeadBuffer(token);
   return `/api/providers/stream-proxy?token=${token}`;
 }
 const ALLOWED_UPLOAD_EXT = SUPPORTED_EXTENSIONS;
@@ -778,9 +1063,23 @@ export async function startServer(options?: {
     nativeIpcAvailable: discordRpcClient.getStatus().available,
   };
 
-  // Initialize SQLite and scan local library-media on startup
+  // Initialize SQLite and scan local library-media on startup.
   const db = getDb();
-  await scanLocalLibrary();
+
+  const podcastContinueItems = (): Array<{ episode: ReturnType<typeof getContinueListeningEpisodes>[number]; show: NonNullable<ReturnType<typeof getPodcastShowById>> }> =>
+    getContinueListeningEpisodes(db, 12)
+      .map((episode) => ({ episode, show: getPodcastShowById(db, episode.showId) }))
+      .filter((item): item is { episode: ReturnType<typeof getContinueListeningEpisodes>[number]; show: NonNullable<ReturnType<typeof getPodcastShowById>> } => Boolean(item.show));
+
+  // Reconcile the library in the background. Large libraries can take tens of
+  // seconds to walk; blocking server startup on that delay would leave the app
+  // stuck on a blank window. Existing tracks are already in SQLite, and the UI
+  // surfaces live scan progress through `scanState`.
+  setTimeout(() => {
+    void scanLocalLibrary().catch((err) => {
+      console.error('[library] Startup scan failed:', err);
+    });
+  }, 750).unref();
 
   // Background retry worker for queued offline scrobbles every 3 minutes
   setInterval(() => {
@@ -805,6 +1104,7 @@ export async function startServer(options?: {
         runtime: 'desktop-web-bridge',
         os: process.platform,
         arch: process.arch,
+        version: APP_VERSION,
         sqliteEngine: 'node:sqlite (WAL + FTS5)',
         audioEngine: 'Web Audio API Dual-Deck Crossfade + 10-Band DSP',
         dataDir: DATA_DIR,
@@ -868,7 +1168,7 @@ export async function startServer(options?: {
           });
         }
         if (!resolvedStream.ok || !resolvedStream.upstreamUrl) {
-          res.status(502).json({ error: resolvedStream.error || 'Unable to stream this track right now.' });
+          res.status(502).json({ error: resolvedStream.error || 'This recording could not be streamed from its source.' });
           return;
         }
         const proxiedUrl = registerProxyStream(
@@ -944,6 +1244,56 @@ export async function startServer(options?: {
       return;
     }
     res.sendFile(resolved);
+  });
+
+  // --- Safe External Artwork Proxy (for cross-origin canvas color extraction) ---
+  app.get('/api/artwork-proxy', async (req, res) => {
+    const rawUrl = String(req.query.url || '').trim();
+    if (!rawUrl) {
+      res.status(400).end();
+      return;
+    }
+    const allowedHosts = [...UPSTREAM_PROVIDER_HOSTS, ...ARTWORK_CDN_HOSTS];
+    const check = validateSafeExternalUrl(rawUrl, allowedHosts);
+    if (!check.ok) {
+      res.status(403).end();
+      return;
+    }
+    try {
+      const { response: upstream } = await fetchMediaWithSafeRedirects({
+        url: rawUrl,
+        requiresOriginHeaders: false,
+        timeoutMs: 8000,
+        maxRedirects: 4,
+        allowedHosts,
+        checkStreamExpiry: false,
+      });
+      if (!upstream.ok) {
+        res.status(upstream.status).end();
+        return;
+      }
+      const contentType = String(upstream.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+      if (!contentType.startsWith('image/')) {
+        res.status(415).end();
+        return;
+      }
+      const contentLength = Number(upstream.headers.get('content-length') || 0);
+      if (contentLength > 8 * 1024 * 1024) {
+        res.status(413).end();
+        return;
+      }
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      if (buf.length === 0 || buf.length > 8 * 1024 * 1024) {
+        res.status(413).end();
+        return;
+      }
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.send(buf);
+    } catch {
+      res.status(502).end();
+    }
   });
 
   // --- Library Scan & File Import ---
@@ -1222,7 +1572,7 @@ export async function startServer(options?: {
       });
       return;
     }
-    const { title, artist, album, durationSec, videoId, isrc, forceRefresh } = req.body as {
+    const { title, artist, album, durationSec, videoId, isrc, forceRefresh, syncedOnly } = req.body as {
       title?: string;
       artist?: string;
       album?: string;
@@ -1230,6 +1580,7 @@ export async function startServer(options?: {
       videoId?: string;
       isrc?: string;
       forceRefresh?: boolean;
+      syncedOnly?: boolean;
     };
     if (!String(title || '').trim() && !String(artist || '').trim()) {
       res.status(400).json({ error: 'Track title or artist is required' });
@@ -1237,6 +1588,7 @@ export async function startServer(options?: {
     }
 
     const lookup = await fetchMultiProviderLyrics({
+      db,
       title: String(title || '').trim(),
       artist: String(artist || '').trim(),
       album: album ? String(album).trim() : undefined,
@@ -1247,6 +1599,7 @@ export async function startServer(options?: {
       enabledProviders: settings.lyricsEnabledProviders,
       preferWordSync: settings.lyricsPreferWordSync !== false,
       preferOriginalLang: settings.lyricsPreferOriginalLang !== false,
+      syncedOnly: Boolean(syncedOnly),
       forceRefresh: Boolean(forceRefresh),
     });
 
@@ -1262,7 +1615,7 @@ export async function startServer(options?: {
   });
 
   app.post('/api/lyrics/clear-cache', (_req, res) => {
-    const cleared = clearLyricsCache();
+    const cleared = clearLyricsCache() + clearPersistentLyricsCache(db);
     res.json({ ok: true, cleared, stats: getLyricsCacheStats() });
   });
 
@@ -1337,54 +1690,234 @@ export async function startServer(options?: {
     });
   });
 
-  // --- Real Online Discovery Feed (YouTube Music InnerTube + JioSaavn Trending) ---
+  // --- Real Online Discovery Feed (SWR Cache + YouTube Music InnerTube + Multi-Provider Catalog) ---
+  const DISCOVER_FRESH_MS = 8 * 60 * 1000;
+  const DISCOVER_REVALIDATE_MS = 2.5 * 60 * 1000;
+  const discoverFeedMemCache = new Map<
+    string,
+    { sections: DiscoverSection[]; fetchedAt: string; updatedAtMs: number }
+  >();
+  const discoverFeedInFlight = new Map<
+    string,
+    Promise<{ sections: DiscoverSection[]; fetchedAt: string; errors: string[] }>
+  >();
+
+  const loadDiscoverTabFresh = async (
+    tab: 'home' | 'explore' | 'charts'
+  ): Promise<{ sections: DiscoverSection[]; fetchedAt: string; errors: string[] }> => {
+    const existing = discoverFeedInFlight.get(tab);
+    if (existing) return existing;
+
+    const task = (async () => {
+      const browseId =
+        tab === 'charts'
+          ? 'FEmusic_charts'
+          : tab === 'explore'
+            ? 'FEmusic_explore'
+            : 'FEmusic_home';
+
+      const [ytFeed, saavnHomeFeed] = await Promise.all([
+        fetchYtMusicHome(browseId, db).catch(() => ({
+          sections: [] as DiscoverSection[],
+          fetchedAt: new Date().toISOString(),
+          error: 'InnerTube feed error',
+        })),
+        tab === 'home'
+          ? fetchJioSaavnTrending().catch(() => ({ section: null as null, error: 'JioSaavn error' }))
+          : Promise.resolve({ section: null as null, error: undefined }),
+      ]);
+
+      let sections = [...ytFeed.sections];
+      if (saavnHomeFeed.section) {
+        sections.push({
+          ...saavnHomeFeed.section,
+          title: 'Trending Worldwide',
+          subtitle: 'Popular right now',
+        });
+      }
+
+      // Personalized taste shelves seeded from real listening history & liked artists/genres (up to 2 fast queries)
+      if (tab === 'home') {
+        try {
+          const allLocalTracks = getAllTracks(db);
+          const curStats = getListeningStats(db);
+          const tasteSeeds = buildTasteSeedQueries(allLocalTracks, curStats).slice(0, 2);
+          if (tasteSeeds.length > 0) {
+            const seedResults = await Promise.allSettled(
+              tasteSeeds.map(async (seed): Promise<DiscoverSection> => {
+                const [saavnRes, ytRes] = await Promise.all([
+                  searchJioSaavn(seed.query, 10).catch(() => ({ items: [] })),
+                  searchYtMusic(seed.query, 'songs').catch(() => ({ items: [] })),
+                ]);
+                const items = mergeUnifiedOnlineResults([ytRes.items, saavnRes.items], 14);
+                return {
+                  id: `personal-${seed.kind}-${seed.label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+                  title: seed.kind === 'artist' ? `Inspired by ${seed.label}` : `For ${seed.label} Listeners`,
+                  subtitle: `Tailored from your library & plays`,
+                  provider: 'ytmusic',
+                  items,
+                };
+              })
+            );
+            const personalShelves = seedResults
+              .filter((r): r is PromiseFulfilledResult<DiscoverSection> => r.status === 'fulfilled' && r.value.items.length > 0)
+              .map((r) => r.value);
+            if (personalShelves.length > 0) {
+              sections = [...personalShelves, ...sections];
+            }
+          }
+        } catch {
+          // Keep core feed resilient if taste seeding fails
+        }
+      }
+
+      // Multi-provider catalog fallback across ALL tabs (home / explore / charts) whenever InnerTube drops
+      if (sections.length === 0) {
+        const fallbackSections = await fetchJioSaavnCatalogSections(tab).catch(() => [] as DiscoverSection[]);
+        sections = [...fallbackSections];
+      }
+
+      const sanitizedSections = deduplicateDiscoverSections(
+        sections.map((sec) => ({
+          ...sec,
+          title: sanitizeDisplayLabel(sec.title, 'Recommended'),
+          subtitle: sec.subtitle ? sanitizeDisplayLabel(sec.subtitle, '') : undefined,
+          items: sec.items.map(cleanOnlineTrackForDisplay),
+        }))
+      );
+
+      const fetchedAt = ytFeed.fetchedAt || new Date().toISOString();
+      if (sanitizedSections.length > 0) {
+        discoverFeedMemCache.set(tab, {
+          sections: sanitizedSections,
+          fetchedAt,
+          updatedAtMs: Date.now(),
+        });
+        try {
+          db.prepare('INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)').run(
+            `discover_feed:${tab}`,
+            JSON.stringify({ sections: sanitizedSections, fetchedAt, updatedAtMs: Date.now() })
+          );
+        } catch {
+          // ignore kv persistence errors
+        }
+      }
+
+      return {
+        sections: sanitizedSections,
+        fetchedAt,
+        errors: sanitizedSections.length === 0 ? [ytFeed.error, saavnHomeFeed.error].filter((e): e is string => Boolean(e)) : [],
+      };
+    })();
+
+    discoverFeedInFlight.set(tab, task);
+    try {
+      return await task;
+    } finally {
+      discoverFeedInFlight.delete(tab);
+    }
+  };
+
   app.get('/api/discover/feed', async (req, res) => {
     const settings = getSettings(db);
+    const podcastContinue = getContinueListeningEpisodes(db, 6);
+    const podcastLatest = getFollowedLatestEpisodes(db, 10, 0).episodes;
     if (!settings.onlineProvidersEnabled) {
       res.json({
         offlineMode: true,
         sections: [],
+        podcastContinue,
+        podcastLatest,
         fetchedAt: null,
         message: 'Online providers are disabled in Privacy settings. Enable Online Providers to load live YouTube Music & JioSaavn feeds.',
       });
       return;
     }
 
-    const tab = String(req.query.tab || 'home');
-    const browseId =
-      tab === 'charts'
-        ? 'FEmusic_charts'
-        : tab === 'explore'
-          ? 'FEmusic_explore'
-          : 'FEmusic_home';
+    const rawTab = String(req.query.tab || 'home');
+    const tab: 'home' | 'explore' | 'charts' =
+      rawTab === 'charts' ? 'charts' : rawTab === 'explore' ? 'explore' : 'home';
+    const forceRefresh = req.query.refresh === '1';
 
-    const [ytFeed, saavnFeed] = await Promise.all([
-      fetchYtMusicHome(browseId),
-      tab === 'home' ? fetchJioSaavnTrending() : Promise.resolve({ section: null as null, error: undefined }),
-    ]);
-
-    const sections = [...ytFeed.sections];
-    if (saavnFeed.section) {
-      sections.push({
-        ...saavnFeed.section,
-        title: 'Trending Worldwide',
-        subtitle: 'Popular right now',
-      });
+    let cached = discoverFeedMemCache.get(tab);
+    if (!cached) {
+      try {
+        const kvRow = db.prepare('SELECT value FROM kv WHERE key = ?').get(`discover_feed:${tab}`) as
+          | { value?: string }
+          | undefined;
+        if (kvRow?.value) {
+          const parsed = JSON.parse(kvRow.value) as {
+            sections?: DiscoverSection[];
+            fetchedAt?: string;
+            updatedAtMs?: number;
+          };
+          if (Array.isArray(parsed.sections) && parsed.sections.length > 0) {
+            cached = {
+              sections: parsed.sections,
+              fetchedAt: parsed.fetchedAt || new Date().toISOString(),
+              updatedAtMs: Number(parsed.updatedAtMs || 0),
+            };
+            discoverFeedMemCache.set(tab, cached);
+          }
+        }
+      } catch {
+        // ignore corrupted cache
+      }
     }
 
-    const sanitizedSections = sections.map((sec) => ({
-      ...sec,
-      title: sanitizeDisplayLabel(sec.title, 'Recommended'),
-      subtitle: sec.subtitle ? sanitizeDisplayLabel(sec.subtitle, '') : undefined,
-      items: sec.items.map(cleanOnlineTrackForDisplay),
-    }));
+    const ageMs = cached ? Date.now() - cached.updatedAtMs : Infinity;
+    if (!forceRefresh && cached && cached.sections.length > 0 && ageMs < DISCOVER_FRESH_MS) {
+      if (ageMs >= DISCOVER_REVALIDATE_MS) {
+        void loadDiscoverTabFresh(tab).catch(() => {});
+      }
+      res.json({
+        offlineMode: false,
+        tab,
+        sections: cached.sections,
+        podcastContinue,
+        podcastLatest,
+        fetchedAt: cached.fetchedAt,
+        errors: [],
+      });
+      return;
+    }
+
+    const fresh = await loadDiscoverTabFresh(tab);
+    if (fresh.sections.length > 0) {
+      res.json({
+        offlineMode: false,
+        tab,
+        sections: fresh.sections,
+        podcastContinue,
+        podcastLatest,
+        fetchedAt: fresh.fetchedAt,
+        errors: [],
+      });
+      return;
+    }
+
+    // Serve stale persisted sections gracefully instead of throwing an error screen when offline/upstream fails
+    if (cached && cached.sections.length > 0) {
+      res.json({
+        offlineMode: false,
+        tab,
+        sections: cached.sections,
+        podcastContinue,
+        podcastLatest,
+        fetchedAt: cached.fetchedAt,
+        errors: [],
+      });
+      return;
+    }
 
     res.json({
       offlineMode: false,
       tab,
-      sections: sanitizedSections,
-      fetchedAt: ytFeed.fetchedAt,
-      errors: [ytFeed.error, saavnFeed.error].filter(Boolean),
+      sections: [],
+      podcastContinue,
+      podcastLatest,
+      fetchedAt: fresh.fetchedAt,
+      errors: fresh.errors,
     });
   });
 
@@ -1454,8 +1987,8 @@ export async function startServer(options?: {
               : Boolean(settings.showAlternateVersions);
         const preferOriginal = settings.preferOriginalStudio !== false;
         const [ytSongs, ytVideos, saavnRes, sugg] = await Promise.all([
-          searchYtMusic(q, 'songs').catch(() => ({ items: [] })),
-          searchYtMusic(q, 'videos').catch(() => ({ items: [] })),
+          searchYtMusic(q, 'songs', { db }).catch(() => ({ items: [] })),
+          searchYtMusic(q, 'videos', { db }).catch(() => ({ items: [] })),
           searchJioSaavn(q, 10).catch(() => ({ items: [] })),
           fetchYtMusicSuggestions(q).catch(() => []),
         ]);
@@ -1631,6 +2164,10 @@ export async function startServer(options?: {
   app.post('/api/presence/update', async (req, res) => {
     const body = (req.body || {}) as Partial<RichPresenceState> & {
       discordConfig?: AppSettings['discordConfig'];
+      genre?: string;
+      year?: number | null;
+      sourceType?: 'local' | 'online';
+      providerId?: string;
     };
     const settings = getSettings(db);
     const cfg = body.discordConfig || settings.discordConfig;
@@ -1642,9 +2179,25 @@ export async function startServer(options?: {
     const artworkUrl = body.artworkUrl !== undefined ? String(body.artworkUrl).slice(0, 400) : livePresence.artworkUrl;
     const durationSec = body.durationSec !== undefined ? Number(body.durationSec) || 0 : livePresence.durationSec;
     const positionSec = body.positionSec !== undefined ? Number(body.positionSec) || 0 : livePresence.positionSec;
+    const genre = body.genre !== undefined ? String(body.genre).slice(0, 64) : undefined;
+    const year = body.year !== undefined && body.year !== null ? Number(body.year) || null : null;
+    const sourceType = body.sourceType === 'online' ? 'online' : 'local';
+    const providerId = body.providerId !== undefined ? String(body.providerId).slice(0, 64) : undefined;
 
     const rendered = renderDiscordActivity(
-      { title, artist, album, artworkUrl, durationSec, positionSec, isPlaying },
+      {
+        title,
+        artist,
+        album,
+        genre,
+        year,
+        sourceType,
+        providerId,
+        artworkUrl,
+        durationSec,
+        positionSec,
+        isPlaying,
+      },
       cfg
     );
     let ipcStatus;
@@ -1720,6 +2273,7 @@ export async function startServer(options?: {
       artworkUrl?: string;
       format?: string;
       bitrate?: number;
+      sampleRate?: number;
       externalId?: string;
       providerId?: string;
       lyricsRaw?: string;
@@ -1730,6 +2284,9 @@ export async function startServer(options?: {
       res.status(400).json({ error: 'Track title is required' });
       return;
     }
+    const formatLabel = String(body.format || 'Stream').trim() || 'Stream';
+    const numericBitrate = Number.isFinite(Number(body.bitrate)) && Number(body.bitrate) > 0 ? Math.round(Number(body.bitrate)) : 0;
+    const numericSampleRate = Number.isFinite(Number(body.sampleRate)) && Number(body.sampleRate) > 0 ? Math.round(Number(body.sampleRate)) : 0;
     const id = String(body.id || '').trim() || generateId('online');
     const virtualPath = `online://${id}`;
     const now = new Date().toISOString();
@@ -1740,7 +2297,10 @@ export async function startServer(options?: {
     if (existing) {
       db.prepare(
         `UPDATE tracks
-         SET title = ?, artist = ?, album = ?, duration_sec = ?, artwork_url = ?, format = ?, bitrate = ?,
+         SET title = ?, artist = ?, album = ?, duration_sec = ?, artwork_url = ?,
+             format = CASE WHEN ? != 'Stream' THEN ? ELSE format END,
+             bitrate = COALESCE(NULLIF(?, 0), bitrate),
+             sample_rate = COALESCE(NULLIF(?, 0), sample_rate),
              external_id = COALESCE(NULLIF(?, ''), external_id),
              lyrics_raw = CASE WHEN ? != '' THEN ? ELSE lyrics_raw END,
              last_played_at = ?
@@ -1751,8 +2311,10 @@ export async function startServer(options?: {
         String(body.album || 'Single'),
         Number(body.durationSec || 0),
         String(body.artworkUrl || ''),
-        String(body.format || '320 kbps'),
-        Number(body.bitrate || 320000),
+        formatLabel,
+        formatLabel,
+        numericBitrate,
+        numericSampleRate,
         String(body.externalId || ''),
         String(body.lyricsRaw || ''),
         String(body.lyricsRaw || ''),
@@ -1770,7 +2332,7 @@ export async function startServer(options?: {
         (id, title, artist, album, genre, year, duration_sec, file_path, format, sample_rate, bitrate, file_size,
          artwork_url, accent_color, liked, play_count, added_at, last_played_at, lyrics_raw, lyrics_provider,
          lyrics_offset_ms, source_type, missing, stream_url, external_id, provider_id)
-       VALUES (?, ?, ?, ?, 'Music', NULL, ?, ?, ?, 44100, ?, 0, ?, '#e4e4e7', 0, 0, ?, ?, ?, 'Synced', 0, 'online', 0, '', ?, ?)`
+       VALUES (?, ?, ?, ?, 'Music', NULL, ?, ?, ?, ?, ?, 0, ?, '#e4e4e7', 0, 0, ?, ?, ?, 'Synced', 0, 'online', 0, '', ?, ?)`
     ).run(
       id,
       title,
@@ -1778,8 +2340,9 @@ export async function startServer(options?: {
       String(body.album || 'Single'),
       Number(body.durationSec || 0),
       virtualPath,
-      String(body.format || '320 kbps'),
-      Number(body.bitrate || 320000),
+      formatLabel,
+      numericSampleRate,
+      numericBitrate,
       String(body.artworkUrl || ''),
       now,
       now,
@@ -1906,6 +2469,14 @@ export async function startServer(options?: {
 
   // --- Keyless Playlist URL Importer (Transactional, Deduplicated, Per-Song Artwork) ---
   app.post('/api/playlists/import-url', async (req, res) => {
+    const requestSettings = getSettings(db);
+    if (!requestSettings.onlineProvidersEnabled) {
+      res.status(403).json({
+        error:
+          'Online providers are disabled in Privacy settings. Enable them to import playlists from a URL.',
+      });
+      return;
+    }
     const { url, queueDownloads = false, bitrateKbps } = req.body as {
       url?: string;
       queueDownloads?: boolean;
@@ -2120,7 +2691,7 @@ export async function startServer(options?: {
       return;
     }
 
-    const result = await searchYtMusic(q, filter);
+    const result = await searchYtMusic(q, filter, { db });
     res.json({ source: 'ytmusic', items: result.items, error: result.error });
   });
 
@@ -2141,7 +2712,57 @@ export async function startServer(options?: {
       res.status(403).json({ error: 'Online providers are disabled in Privacy settings.' });
       return;
     }
-    const detail = await fetchYtMusicBrowse(req.params.browseId);
+    const quick = req.query.quick === '1';
+    const warmFirst = req.query.warmFirst === '1' || quick;
+    const detail = await fetchYtMusicBrowse(req.params.browseId, db, { maxPages: quick ? 0 : 8 });
+    if (warmFirst && detail.items.length > 0) {
+      const firstPlayable = detail.items.find((i) => i.streamable) || detail.items[0];
+      if (firstPlayable && (firstPlayable.videoId || firstPlayable.title)) {
+        const chosenBitrate = settings.streamBitrateKbps ?? 320;
+        const reuseKey = [
+          firstPlayable.provider || 'ytmusic',
+          firstPlayable.videoId || '',
+          firstPlayable.title.toLowerCase(),
+          firstPlayable.artist.toLowerCase(),
+          String(chosenBitrate),
+        ].join('::');
+        void resolveSpotdlPlayableStream(db, {
+          provider: firstPlayable.provider,
+          videoId: firstPlayable.videoId,
+          encryptedMediaUrl: firstPlayable.encryptedMediaUrl,
+          title: firstPlayable.title,
+          artist: firstPlayable.artist,
+          durationSec: firstPlayable.durationSec,
+          targetBitrate: chosenBitrate,
+          purpose: 'playback',
+        })
+          .then((resolved) => {
+            if (resolved.ok && resolved.upstreamUrl) {
+              registerProxyStream(
+                resolved.upstreamUrl,
+                resolved.mimeType || 'audio/mp4',
+                resolved.transcodeKbps,
+                resolved.userAgent,
+                {
+                  requiresOriginHeaders: resolved.requiresOriginHeaders,
+                  isHls: resolved.isHls,
+                  fallbackSources: resolved.fallbackSources,
+                  reuseKey,
+                  trackHint: {
+                    title: firstPlayable.title,
+                    artist: firstPlayable.artist,
+                    durationSec: firstPlayable.durationSec,
+                    videoId: resolved.matchedVideoId || firstPlayable.videoId,
+                    encryptedMediaUrl: firstPlayable.encryptedMediaUrl,
+                    provider: firstPlayable.provider,
+                  },
+                }
+              );
+            }
+          })
+          .catch(() => {});
+      }
+    }
     res.json(detail);
   });
 
@@ -2231,26 +2852,62 @@ export async function startServer(options?: {
   });
 
   app.post('/api/providers/youtube-cookies/test', async (_req, res) => {
-    const probe = await resolveYtMusicAudioStream('4D7u5KF7SP8', { db, preferredKbps: 320 });
+    const accountProbe = await probeYouTubeAccountSession(db);
+    const cookieStatus = getYouTubeCookiesStatus(db);
+    if (!accountProbe.cookiesPresent) {
+      res.json({
+        ok: false,
+        clientUsed: null,
+        bitrateKbps: null,
+        reason: accountProbe.reason,
+        cookieStatus,
+      });
+      return;
+    }
+    const streamProbe = await resolveYtMusicAudioStream('4D7u5KF7SP8', {
+      db,
+      preferredKbps: 320,
+      preferWebClients: accountProbe.authenticated,
+      bypassCache: true,
+    });
+    const kbps = streamProbe.bitrate ? Math.round(streamProbe.bitrate / 1000) : null;
+    const ok = accountProbe.authenticated && streamProbe.ok;
+    const reason = ok
+      ? `${accountProbe.reason} Playback verified via ${streamProbe.clientUsed} (${kbps || '?'} kbps).`
+      : !accountProbe.authenticated
+        ? accountProbe.reason
+        : `${accountProbe.reason} Audio probe note: ${streamProbe.reason || 'Unavailable'}`;
     res.json({
-      ok: probe.ok,
-      clientUsed: probe.clientUsed || null,
-      bitrateKbps: probe.bitrate ? Math.round(probe.bitrate / 1000) : null,
-      reason: probe.ok
-        ? `Direct YouTube scrape succeeded via ${probe.clientUsed} (${probe.bitrate ? Math.round(probe.bitrate / 1000) : '?'} kbps).`
-        : probe.reason || 'YouTube did not return a direct audio stream.',
-      cookieStatus: getYouTubeCookiesStatus(db),
+      ok,
+      clientUsed: streamProbe.clientUsed || null,
+      bitrateKbps: kbps,
+      accountName: accountProbe.accountName,
+      authenticated: accountProbe.authenticated,
+      reason,
+      cookieStatus,
     });
   });
 
-  // --- Real Audio Stream Resolver (SpotDL + YouTube Scraping + 320/246 kbps FFmpeg) ---
+  // --- Real Audio Stream Resolver (Fast Race + SpotDL + YouTube Scraping + Head Pre-Buffer Proxy) ---
   app.post('/api/providers/resolve-stream', async (req, res) => {
     const settings = getSettings(db);
     if (!settings.onlineProvidersEnabled) {
       res.status(403).json({ error: 'Online providers are disabled in Privacy settings.' });
       return;
     }
-    const { provider, videoId, encryptedMediaUrl, bitrate, title, artist, durationSec } = req.body as {
+    const {
+      provider,
+      videoId,
+      encryptedMediaUrl,
+      bitrate,
+      title,
+      artist,
+      durationSec,
+      prefetch,
+      bypassCache,
+      skipYouTube,
+      skipSaavn,
+    } = req.body as {
       provider?: string;
       videoId?: string;
       encryptedMediaUrl?: string;
@@ -2258,9 +2915,20 @@ export async function startServer(options?: {
       title?: string;
       artist?: string;
       durationSec?: number;
+      prefetch?: boolean;
+      bypassCache?: boolean;
+      skipYouTube?: boolean;
+      skipSaavn?: boolean;
     };
 
     const chosenBitrate = bitrate ?? settings.streamBitrateKbps ?? 320;
+    const reuseKey = [
+      (provider || 'spotdl').trim().toLowerCase(),
+      (videoId || '').trim(),
+      (title || '').trim().toLowerCase(),
+      (artist || '').trim().toLowerCase(),
+      String(chosenBitrate),
+    ].join('::');
 
     // Fast path: if an identical studio/version track is already saved locally on disk, play it instantly!
     if (title || videoId) {
@@ -2275,6 +2943,10 @@ export async function startServer(options?: {
         { preferLocalOnly: true }
       );
       if (localMatch && localMatch.track.sourceType === 'local' && !localMatch.fileMissingOnDisk) {
+        if (prefetch) {
+          res.json({ ok: true, cached: true, qualityLabel: localMatch.track.format || 'Local' });
+          return;
+        }
         res.json({
           ok: true,
           playbackMode: 'audio',
@@ -2282,6 +2954,7 @@ export async function startServer(options?: {
           backupVideoIds: [],
           streamUrl: `/api/audio/${encodeURIComponent(localMatch.track.id)}`,
           qualityLabel: localMatch.track.format || 'Local',
+          stageTimingsMs: { localHit: 1, totalMs: 1 },
         });
         return;
       }
@@ -2295,26 +2968,105 @@ export async function startServer(options?: {
       artist,
       durationSec,
       targetBitrate: chosenBitrate,
+      purpose: 'playback',
+      bypassCache: Boolean(bypassCache),
+      skipYouTube: Boolean(skipYouTube),
+      skipSaavn: Boolean(skipSaavn),
+      preferWebClients: Boolean(bypassCache),
     });
 
+    if (prefetch) {
+      if (resolved.ok && resolved.upstreamUrl) {
+        registerProxyStream(
+          resolved.upstreamUrl,
+          resolved.mimeType || 'audio/mp4',
+          resolved.transcodeKbps,
+          resolved.userAgent,
+          {
+            requiresOriginHeaders: resolved.requiresOriginHeaders,
+            isHls: resolved.isHls,
+            fallbackSources: resolved.fallbackSources,
+            reuseKey,
+            trackHint: {
+              title,
+              artist,
+              durationSec,
+              videoId: resolved.matchedVideoId || videoId,
+              encryptedMediaUrl,
+              provider,
+            },
+          }
+        );
+      }
+      res.json({
+        ok: resolved.ok,
+        cached: resolved.ok,
+        matchedVideoId: resolved.matchedVideoId,
+        qualityLabel: resolved.ok ? sanitizeDisplayLabel(resolved.qualityLabel, 'Audio Stream') : 'Unavailable',
+        stageTimingsMs: resolved.stageTimingsMs,
+      });
+      return;
+    }
+
     if (!resolved.ok || !resolved.upstreamUrl) {
-      const fallbackVideoId =
+      let fallbackVideoId =
         resolved.matchedVideoId ||
         (videoId && /^[a-zA-Z0-9_-]{6,20}$/.test(videoId) ? videoId : undefined);
+      let extraBackups = resolved.backupVideoIds || [];
+      if (title) {
+        const rescueHits = await searchYtMusic([title, artist].filter(Boolean).join(' '), 'songs', { db, timeoutMs: 2600 })
+          .catch(() => ({ items: [] }));
+        const targetIsExplicitAlt = classifyRecordingVersion(title, '', '') !== 'studio';
+        const rankedRescue = rankRecordingCandidates(
+          {
+            title,
+            artist: artist || '',
+            durationSec: durationSec || undefined,
+          },
+          rescueHits.items
+            .flatMap((i) => {
+              const rescueVideoId = i.videoId;
+              if (!rescueVideoId || !/^[a-zA-Z0-9_-]{6,20}$/.test(rescueVideoId)) return [];
+              return [{
+                id: i.id,
+                provider: i.provider || 'ytmusic',
+                title: i.title,
+                artist: i.artist,
+                album: i.album,
+                durationSec: i.durationSec,
+                videoId: rescueVideoId,
+                officialSource: /topic|vevo|official/i.test(i.artist || ''),
+              }];
+            }),
+          {
+            preferOriginalStudio: !targetIsExplicitAlt,
+            includeAlternateVersions: targetIsExplicitAlt,
+          }
+        );
+        const verifiedIds = rankedRescue.ranked
+          .filter((r) => r.score >= 70 && (targetIsExplicitAlt || isStudioCompatibleVersion(r.versionKind)))
+          .map((r) => r.candidate.videoId)
+          .filter((v): v is string => Boolean(v));
+        if (verifiedIds[0]) {
+          fallbackVideoId = verifiedIds[0];
+          extraBackups = verifiedIds.slice(1, 5);
+        }
+      }
       if (fallbackVideoId) {
         res.json({
           ok: true,
           playbackMode: 'youtube-embed',
           matchedVideoId: fallbackVideoId,
-          backupVideoIds: resolved.backupVideoIds || [],
+          backupVideoIds: extraBackups,
           streamUrl: `yt-embed://${fallbackVideoId}`,
-          qualityLabel: 'YouTube Audio',
+          qualityLabel: 'Audio Stream',
+          stageTimingsMs: resolved.stageTimingsMs,
         });
         return;
       }
       res.status(502).json({
         ok: false,
-        error: resolved.error || 'Unable to resolve playable audio stream.',
+        error: resolved.error || 'This recording could not be streamed from its source.',
       });
       return;
     }
@@ -2325,10 +3077,10 @@ export async function startServer(options?: {
       return;
     }
 
-    const cleanQuality = sanitizeDisplayLabel(
-      resolved.qualityLabel,
-      chosenBitrate === 'original' ? 'Original' : `${chosenBitrate} kbps`
-    );
+    const cleanQuality = sanitizeDisplayLabel(resolved.qualityLabel, 'Audio Stream');
+    if (resolved.stageTimingsMs?.totalMs !== undefined) {
+      res.setHeader('X-Styopify-Resolve-Ms', String(resolved.stageTimingsMs.totalMs));
+    }
 
     res.json({
       ok: true,
@@ -2341,12 +3093,23 @@ export async function startServer(options?: {
         resolved.transcodeKbps,
         resolved.userAgent,
         {
+          requiresOriginHeaders: resolved.requiresOriginHeaders,
           isHls: resolved.isHls,
           fallbackSources: resolved.fallbackSources,
-          trackHint: { title, artist, durationSec },
+          reuseKey,
+          bypassCache: Boolean(bypassCache),
+          trackHint: {
+            title,
+            artist,
+            durationSec,
+            videoId: resolved.matchedVideoId || videoId,
+            encryptedMediaUrl,
+            provider,
+          },
         }
       ),
       qualityLabel: cleanQuality,
+      stageTimingsMs: resolved.stageTimingsMs,
     });
   });
 
@@ -2379,7 +3142,7 @@ export async function startServer(options?: {
           '-user_agent',
           effectiveUserAgent,
         ];
-        if (/googlevideo\.com/i.test(entry.url)) {
+        if (/googlevideo\.com/i.test(entry.url) && entry.requiresOriginHeaders) {
           ffArgs.push('-headers', 'Origin: https://www.youtube.com\r\nReferer: https://www.youtube.com/\r\n');
         }
         ffArgs.push(
@@ -2424,7 +3187,13 @@ export async function startServer(options?: {
     }
 
     const candidates: ProxyFallbackSource[] = [
-      { url: entry.url, mimeType: entry.mimeType || 'audio/mp4', userAgent: effectiveUserAgent, isHls: entry.isHls },
+      {
+        url: entry.url,
+        mimeType: entry.mimeType || 'audio/mp4',
+        userAgent: effectiveUserAgent,
+        isHls: entry.isHls,
+        requiresOriginHeaders: entry.requiresOriginHeaders,
+      },
       ...(entry.fallbackSources || []),
     ];
     let triedLazySoundCloud = false;
@@ -2435,25 +3204,50 @@ export async function startServer(options?: {
       const candCheck = validateSafeExternalUrl(candidate.url, MEDIA_STREAM_HOSTS);
       if (!candCheck.ok) continue;
 
-      // Never proxy an already-expired signed CDN URL; trigger fresh re-resolve immediately
-      if (isStreamUrlExpired(candidate.url, 30)) {
-        if (!triedFreshReResolve && entry.trackHint?.title) {
-          triedFreshReResolve = true;
-          const refreshed = await resolveSpotdlPlayableStream(db, {
-            title: entry.trackHint.title,
-            artist: entry.trackHint.artist,
-            durationSec: entry.trackHint.durationSec,
-            skipYouTube: /googlevideo\.com/i.test(candidate.url),
+      const triggerFreshReResolve = async () => {
+        invalidateResolvedPlayableCache({
+          videoId: entry.trackHint?.videoId,
+          title: entry.trackHint?.title,
+        });
+        if (triedFreshReResolve || (!entry.trackHint?.title && !entry.trackHint?.videoId)) return;
+        triedFreshReResolve = true;
+        const failedSaavn = /saavncdn\.com|jiosaavn\.com/i.test(candidate.url);
+        const failedGoogle = /googlevideo\.com/i.test(candidate.url);
+        const refreshed = await resolveSpotdlPlayableStream(db, {
+          title: entry.trackHint?.title,
+          artist: entry.trackHint?.artist,
+          durationSec: entry.trackHint?.durationSec,
+          videoId: entry.trackHint?.videoId,
+          preferWebClients: failedGoogle,
+          skipSaavn: failedSaavn,
+          purpose: 'playback',
+          bypassCache: true,
+        });
+        if (refreshed.ok && refreshed.upstreamUrl && refreshed.upstreamUrl !== candidate.url) {
+          candidates.push({
+            url: refreshed.upstreamUrl,
+            mimeType: refreshed.mimeType || 'audio/mp4',
+            userAgent: refreshed.userAgent || effectiveUserAgent,
+            isHls: refreshed.isHls,
+            requiresOriginHeaders: refreshed.requiresOriginHeaders,
           });
-          if (refreshed.ok && refreshed.upstreamUrl) {
-            candidates.push({
-              url: refreshed.upstreamUrl,
-              mimeType: refreshed.mimeType || 'audio/mp4',
-              userAgent: refreshed.userAgent || effectiveUserAgent,
-              isHls: refreshed.isHls,
-            });
+          for (const fb of refreshed.fallbackSources || []) {
+            if (fb.url && fb.url !== candidate.url) {
+              candidates.push({
+                url: fb.url,
+                mimeType: fb.mimeType || 'audio/mp4',
+                userAgent: fb.userAgent || effectiveUserAgent,
+                isHls: fb.isHls,
+                requiresOriginHeaders: fb.requiresOriginHeaders,
+              });
+            }
           }
         }
+      };
+
+      // Never proxy an already-expired signed CDN URL; trigger fresh re-resolve immediately
+      if (isStreamUrlExpired(candidate.url, 30)) {
+        await triggerFreshReResolve();
         continue;
       }
 
@@ -2474,7 +3268,8 @@ export async function startServer(options?: {
             candidate.url,
             candidate.mimeType || 'audio/flac',
             candUa,
-            Boolean(candidate.isHls)
+            Boolean(candidate.isHls),
+            Boolean(candidate.requiresOriginHeaders)
           );
           await serveProgressiveDownload(req, res, dl);
           return;
@@ -2503,88 +3298,272 @@ export async function startServer(options?: {
         }
       }
 
-      // Direct proxy with 1-time transient retry + 403/410 fresh failover
-      for (let attempt = 0; attempt < 2; attempt++) {
-        try {
-          const headers: Record<string, string> = {
-            'User-Agent': candUa,
-          };
-          if (/googlevideo\.com/i.test(candidate.url)) {
-            headers.Origin = 'https://www.youtube.com';
-            headers.Referer = 'https://www.youtube.com/';
+      // Fast In-Memory Head Pre-Buffer hit: serve warmed bytes 0..N immediately (<1ms) and stream tail cleanly
+      if (idx === 0 && !candidate.isHls && !entry.transcodeKbps && candidate.url === entry.url) {
+        const rangeHeaderStr = req.headers.range ? String(req.headers.range) : '';
+        const rangeZeroMatch = !rangeHeaderStr || /^bytes=0-(\d*)$/i.exec(rangeHeaderStr.trim());
+        if (rangeZeroMatch) {
+          if (entry.headPromise && !entry.headBuffer) {
+            await Promise.race([entry.headPromise, new Promise<void>((r) => setTimeout(r, 1200))]);
           }
-          if (req.headers.range) headers.Range = String(req.headers.range);
-          const upstream = await fetch(candidate.url, {
-            headers,
-            signal: AbortSignal.timeout(15000),
-          });
-          if (!upstream.ok && upstream.status !== 206) {
-            if (attempt === 0 && upstream.status >= 500) {
-              await new Promise((r) => setTimeout(r, 350));
-              continue;
+          if (entry.headBuffer && entry.headTotalSize) {
+            const hasRange = Boolean(rangeHeaderStr);
+            const reqEnd =
+              typeof rangeZeroMatch === 'object' && rangeZeroMatch?.[1]
+                ? Math.min(entry.headTotalSize - 1, Number.parseInt(rangeZeroMatch[1], 10))
+                : entry.headTotalSize - 1;
+            const headSliceEnd = Math.min(entry.headBuffer.length - 1, reqEnd);
+            const slice = entry.headBuffer.subarray(0, headSliceEnd + 1);
+            const contentType = entry.headContentType || candidate.mimeType || 'audio/mp4';
+
+            if (reqEnd < entry.headBuffer.length) {
+              res.status(hasRange ? 206 : 200);
+              res.setHeader('Content-Type', contentType);
+              res.setHeader('Accept-Ranges', 'bytes');
+              if (hasRange) {
+                res.setHeader('Content-Range', `bytes 0-${reqEnd}/${entry.headTotalSize}`);
+              }
+              res.setHeader('Content-Length', String(slice.length));
+              res.setHeader('X-Styopify-Proxy-Cache', 'head-mem');
+              res.end(slice);
+              return;
             }
-            if ((upstream.status === 403 || upstream.status === 410) && !triedFreshReResolve && entry.trackHint?.title) {
-              triedFreshReResolve = true;
-              const refreshed = await resolveSpotdlPlayableStream(db, {
-                title: entry.trackHint.title,
-                artist: entry.trackHint.artist,
-                durationSec: entry.trackHint.durationSec,
-                skipYouTube: /googlevideo\.com/i.test(candidate.url),
+
+            try {
+              const tailRange = `bytes=${slice.length}-${reqEnd}`;
+              const tailStream = await streamUpstreamWithSafeRedirects({
+                url: candidate.url,
+                userAgent: candUa,
+                requiresOriginHeaders: candidate.requiresOriginHeaders,
+                rangeHeader: tailRange,
+                timeoutMs: 12_000,
               });
-              if (refreshed.ok && refreshed.upstreamUrl && refreshed.upstreamUrl !== candidate.url) {
-                candidates.push({
-                  url: refreshed.upstreamUrl,
-                  mimeType: refreshed.mimeType || 'audio/mp4',
-                  userAgent: refreshed.userAgent || effectiveUserAgent,
-                  isHls: refreshed.isHls,
-                });
+              if (req.destroyed || res.destroyed) {
+                tailStream.abort();
+                return;
               }
+              const tailEval = evaluateUpstreamStreamHeaders({
+                status: tailStream.status,
+                headers: tailStream.headers,
+                requestedRange: tailRange,
+                requestedOffset: slice.length,
+                fallbackMime: contentType,
+              });
+              if (tailEval.ok && tailEval.status === 206) {
+                const expectedTailBytes = reqEnd - slice.length + 1;
+                res.status(hasRange ? 206 : 200);
+                res.setHeader('Content-Type', contentType);
+                res.setHeader('Accept-Ranges', 'bytes');
+                if (hasRange) {
+                  res.setHeader('Content-Range', `bytes 0-${reqEnd}/${entry.headTotalSize}`);
+                }
+                res.setHeader('Content-Length', String(reqEnd + 1));
+                res.setHeader('X-Styopify-Proxy-Cache', 'head-mem-stream');
+                res.write(slice);
+
+                let activeTailStream = tailStream;
+                let tailBytesSent = 0;
+                let tailResumes = 0;
+                let abortedByClient = false;
+
+                while (true) {
+                  const leg = await new Promise<{ errored: boolean }>((resolveTail) => {
+                    let done = false;
+                    let wq = Promise.resolve();
+                    const cleanup = (errored: boolean) => {
+                      if (done) return;
+                      done = true;
+                      req.off('close', onClientClose);
+                      activeTailStream.stream.off('data', onData);
+                      activeTailStream.stream.off('end', onEnd);
+                      activeTailStream.stream.off('error', onError);
+                      resolveTail({ errored });
+                    };
+                    const onClientClose = () => {
+                      abortedByClient = true;
+                      activeTailStream.abort();
+                      cleanup(false);
+                    };
+                    const onData = (chunk: Buffer) => {
+                      if (done) return;
+                      const remain = Math.max(0, expectedTailBytes - tailBytesSent);
+                      const seg = chunk.length > remain ? chunk.subarray(0, remain) : chunk;
+                      if (seg.length === 0) return;
+                      tailBytesSent += seg.length;
+                      if (!res.write(seg)) {
+                        activeTailStream.stream.pause();
+                        wq = wq.then(
+                          () =>
+                            new Promise<void>((r) => {
+                              if (res.destroyed || res.writableEnded) return r();
+                              res.once('drain', r);
+                            })
+                        ).then(() => {
+                          if (!done && !abortedByClient) activeTailStream.stream.resume();
+                        });
+                      }
+                    };
+                    const onEnd = () => void wq.then(() => cleanup(false));
+                    const onError = () => void wq.then(() => cleanup(true));
+                    req.on('close', onClientClose);
+                    activeTailStream.stream.on('data', onData);
+                    activeTailStream.stream.on('end', onEnd);
+                    activeTailStream.stream.on('error', onError);
+                  });
+
+                  if (abortedByClient || req.destroyed || res.destroyed) return;
+                  const completion = evaluateTransferCompletion({
+                    expectedBytes: expectedTailBytes,
+                    bytesReceived: tailBytesSent,
+                    upstreamErrored: leg.errored,
+                  });
+                  if (completion.complete) {
+                    if (!res.writableEnded) res.end();
+                    return;
+                  }
+                  if (completion.canResume && tailResumes < 3 && !isStreamUrlExpired(candidate.url, 8)) {
+                    tailResumes += 1;
+                    const nextOff = slice.length + tailBytesSent;
+                    const contRange = buildContinuationRangeHeader(nextOff, reqEnd);
+                    const contTail = await streamUpstreamWithSafeRedirects({
+                      url: candidate.url,
+                      userAgent: candUa,
+                      requiresOriginHeaders: candidate.requiresOriginHeaders,
+                      rangeHeader: contRange,
+                      timeoutMs: 12_000,
+                    });
+                    const contEval = evaluateUpstreamStreamHeaders({
+                      status: contTail.status,
+                      headers: contTail.headers,
+                      requestedRange: contRange,
+                      requestedOffset: nextOff,
+                      fallbackMime: contentType,
+                    });
+                    if (contEval.ok && contEval.status === 206) {
+                      activeTailStream = contTail;
+                      continue;
+                    }
+                    contTail.stream.resume();
+                  }
+                  if (!res.writableEnded) {
+                    res.destroy(new Error('UPSTREAM_PREMATURE_EOF'));
+                  }
+                  return;
+                }
+              }
+              tailStream.stream.resume();
+            } catch {
+              if (res.headersSent) {
+                if (!res.writableEnded) res.destroy(new Error('UPSTREAM_PREMATURE_EOF'));
+                return;
+              }
+              // Fall through to standard proxy path seamlessly if tail connection failed before headers
             }
-            break;
-          }
-          const rawCt = (upstream.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-          if (rawCt.includes('text/html') || rawCt.includes('application/json')) {
-            break;
-          }
-          const isGenericBinary = !rawCt || rawCt === 'application/octet-stream' || rawCt === 'binary/octet-stream';
-          const resolvedCt = isGenericBinary ? (candidate.mimeType || 'audio/mp4') : rawCt;
-          res.status(upstream.status);
-          res.setHeader('Content-Type', resolvedCt);
-          res.setHeader('Accept-Ranges', 'bytes');
-          const len = upstream.headers.get('content-length');
-          if (len) res.setHeader('Content-Length', len);
-          const cr = upstream.headers.get('content-range');
-          if (cr) res.setHeader('Content-Range', cr);
-          if (upstream.body) {
-            const reader = upstream.body.getReader();
-            let closed = false;
-            req.on('close', () => {
-              closed = true;
-              void reader.cancel().catch(() => {});
-            });
-            const pump = async () => {
-              while (!closed) {
-                const { done, value } = await reader.read();
-                if (done || closed) break;
-                if (!res.writableEnded) res.write(Buffer.from(value));
-              }
-              if (!res.writableEnded) res.end();
-            };
-            await pump();
-          } else {
-            res.end();
-          }
-          return;
-        } catch {
-          if (res.headersSent) {
-            if (!res.writableEnded) res.end();
-            return;
-          }
-          if (attempt === 0) {
-            await new Promise((r) => setTimeout(r, 350));
-            continue;
           }
         }
+      }
+
+      // Pooled keep-alive proxy with manual redirect check, 5xx retry, 403/410 failover,
+      // and strict Content-Length / Content-Range premature-EOF protection.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const result = await executeIntegrityStreamTransfer({
+          url: candidate.url,
+          userAgent: candUa,
+          requiresOriginHeaders: candidate.requiresOriginHeaders,
+          fallbackMime: candidate.mimeType || 'audio/mp4',
+          requestedRange: req.headers.range ? String(req.headers.range) : undefined,
+          timeoutMs: 12_000,
+          maxResumes: 3,
+          openUpstream: streamUpstreamWithSafeRedirects,
+          isClientClosed: () => Boolean(req.destroyed || res.destroyed),
+          onClientClose: (cb) => {
+            req.on('close', cb);
+            return () => req.off('close', cb);
+          },
+          onHeaders: (status, hdrs) => {
+            res.status(status);
+            for (const [k, v] of Object.entries(hdrs)) {
+              res.setHeader(k, v);
+            }
+          },
+          writeChunk: (chunk) =>
+            new Promise<void>((resolveWrite, rejectWrite) => {
+              if (res.destroyed || res.writableEnded) {
+                rejectWrite(new Error('Downstream closed'));
+                return;
+              }
+              const ok = res.write(chunk);
+              if (ok) {
+                resolveWrite();
+                return;
+              }
+              const onDrain = () => {
+                res.off('close', onClose);
+                resolveWrite();
+              };
+              const onClose = () => {
+                res.off('drain', onDrain);
+                rejectWrite(new Error('Downstream closed during backpressure'));
+              };
+              res.once('drain', onDrain);
+              res.once('close', onClose);
+            }),
+          endResponse: () => {
+            if (!res.writableEnded && !res.destroyed) res.end();
+          },
+          destroyResponse: (err) => {
+            if (!res.writableEnded && !res.destroyed) res.destroy(err);
+          },
+          headersSent: () => res.headersSent,
+        });
+
+        if (result.outcome === 'complete' || result.outcome === 'client-aborted' || result.outcome === 'range-not-satisfiable') {
+          return;
+        }
+        if (res.headersSent) {
+          return;
+        }
+
+        if (
+          attempt === 0 &&
+          (result.code === 'UPSTREAM_ERROR' || result.code === 'RATE_LIMITED') &&
+          (result.status === undefined || result.status >= 500 || result.status === 429)
+        ) {
+          const waitMs = formatRetryDelayMs(
+            1,
+            result.code === 'RATE_LIMITED' ? 'RATE_LIMITED' : 'NETWORK_TIMEOUT',
+            result.retryAfterMs
+          );
+          await new Promise((r) => setTimeout(r, waitMs));
+          continue;
+        }
+
+        if (
+          result.code === 'HTTP_FORBIDDEN' ||
+          result.code === 'STREAM_URL_EXPIRED' ||
+          result.code === 'NON_AUDIO_CONTENT' ||
+          result.code === 'NON_AUDIO_MAGIC' ||
+          result.status === 404
+        ) {
+          await triggerFreshReResolve();
+          if (idx === candidates.length - 1 && !triedLazySoundCloud && entry.trackHint?.title) {
+            triedLazySoundCloud = true;
+            const sc = await findBestSoundCloudStream(
+              entry.trackHint.title,
+              entry.trackHint.artist || '',
+              entry.trackHint.durationSec
+            );
+            if (sc.ok && sc.streamUrl) {
+              candidates.push({
+                url: sc.streamUrl,
+                mimeType: sc.mimeType || 'audio/mp4',
+                userAgent: effectiveUserAgent,
+                isHls: sc.isHls,
+              });
+            }
+          }
+        }
+        break;
       }
     }
 
@@ -2876,20 +3855,38 @@ export async function startServer(options?: {
     res.json({ stats: getListeningStats(db) });
   });
 
+  app.get('/api/stats/play-log', (_req, res) => {
+    res.json({ playLog: getStatsPlayLog(db) });
+  });
+
   app.post('/api/history/event', (req, res) => {
     const settings = getSettings(db);
     if (settings.pauseHistoryRecording) {
       res.json({ recorded: false, stats: getListeningStats(db), tracks: getAllTracks(db) });
       return;
     }
-    const { trackId, listenedSec, completed, trackMeta } = req.body as {
+    const {
+      trackId,
+      listenedSec,
+      completed,
+      status,
+      estimated,
+      sessionId,
+      expectedDurationSec,
+      trackMeta,
+    } = req.body as {
       trackId?: string;
       listenedSec?: number;
       completed?: boolean;
+      status?: 'started' | 'meaningful' | 'completed' | 'skipped';
+      estimated?: boolean;
+      sessionId?: string;
+      expectedDurationSec?: number;
       trackMeta?: {
         title?: string;
         artist?: string;
         album?: string;
+        genre?: string;
         durationSec?: number;
         artworkUrl?: string;
         externalId?: string;
@@ -2900,20 +3897,25 @@ export async function startServer(options?: {
       return;
     }
     const now = new Date().toISOString();
-    let exists = db.prepare('SELECT id FROM tracks WHERE id = ?').get(trackId);
-    if (!exists && trackMeta?.title) {
+    let trackRow = db
+      .prepare('SELECT id, title, artist, album, genre, duration_sec FROM tracks WHERE id = ?')
+      .get(trackId) as
+      | { id: string; title: string; artist: string; album: string; genre: string; duration_sec: number }
+      | undefined;
+    if (!trackRow && trackMeta?.title) {
       db.prepare(
         `INSERT OR IGNORE INTO tracks
           (id, title, artist, album, genre, year, duration_sec, file_path, format, sample_rate, bitrate, file_size,
            artwork_url, accent_color, liked, play_count, added_at, last_played_at, lyrics_raw, lyrics_provider,
            lyrics_offset_ms, source_type, missing, stream_url, external_id, provider_id)
-         VALUES (?, ?, ?, ?, 'Music', NULL, ?, ?, '320 kbps', 44100, 320000, 0, ?, '#e4e4e7', 0, 0, ?, ?, '', 'Synced', 0, 'online', 0, '', ?, 'catalog')`
+         VALUES (?, ?, ?, ?, ?, NULL, ?, ?, 'Stream', 0, 0, 0, ?, '#e4e4e7', 0, 0, ?, ?, '', 'Synced', 0, 'online', 0, '', ?, 'catalog')`
       ).run(
         trackId,
         String(trackMeta.title).trim(),
         String(trackMeta.artist || 'Unknown Artist').trim(),
         String(trackMeta.album || 'Single').trim(),
-        Number(trackMeta.durationSec || 0),
+        String(trackMeta.genre || 'Music').trim(),
+        Number(trackMeta.durationSec || expectedDurationSec || 0),
         `online://${trackId}`,
         String(trackMeta.artworkUrl || ''),
         now,
@@ -2921,25 +3923,648 @@ export async function startServer(options?: {
         String(trackMeta.externalId || '')
       );
       rebuildTrackFts(db, trackId);
-      exists = db.prepare('SELECT id FROM tracks WHERE id = ?').get(trackId);
+      trackRow = db
+        .prepare('SELECT id, title, artist, album, genre, duration_sec FROM tracks WHERE id = ?')
+        .get(trackId) as
+        | { id: string; title: string; artist: string; album: string; genre: string; duration_sec: number }
+        | undefined;
     }
-    if (!exists) {
+    if (!trackRow) {
       res.status(404).json({ error: 'Track not found' });
       return;
     }
-    const sec = Math.max(1, Number(listenedSec || 0));
-    db.prepare(
-      'INSERT INTO listening_history (track_id, played_at, listened_sec, completed) VALUES (?, ?, ?, ?)'
-    ).run(trackId, now, sec, completed ? 1 : 0);
+    const sec = Math.max(1, Math.round(Number(listenedSec || 0)));
+    const resolvedStatus = status || (completed ? 'completed' : sec >= 15 ? 'meaningful' : 'started');
+    const isCompleted = completed || resolvedStatus === 'completed' ? 1 : 0;
+    const durSnap = Number(expectedDurationSec || trackMeta?.durationSec || trackRow.duration_sec || 0);
+    const titleSnap = String(trackMeta?.title || trackRow.title || '').trim();
+    const artistSnap = String(trackMeta?.artist || trackRow.artist || '').trim();
+    const albumSnap = String(trackMeta?.album || trackRow.album || '').trim();
+    const genreSnap = String(trackMeta?.genre || trackRow.genre || '').trim();
+
+    const insertResult = db
+      .prepare(
+        `INSERT INTO listening_history
+          (track_id, played_at, listened_sec, completed, session_id, expected_duration_sec, status, estimated, updated_at,
+           title_snapshot, artist_snapshot, album_snapshot, genre_snapshot)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        trackId,
+        now,
+        sec,
+        isCompleted,
+        String(sessionId || ''),
+        durSnap,
+        resolvedStatus,
+        estimated ? 1 : 0,
+        now,
+        titleSnap,
+        artistSnap,
+        albumSnap,
+        genreSnap
+      );
 
     db.prepare('UPDATE tracks SET play_count = play_count + 1, last_played_at = ? WHERE id = ?').run(now, trackId);
-    res.json({ recorded: true, stats: getListeningStats(db), tracks: getAllTracks(db) });
+    res.json({
+      recorded: true,
+      eventId: Number(insertResult.lastInsertRowid),
+      stats: getListeningStats(db),
+      tracks: getAllTracks(db),
+    });
+  });
+
+  const handleUpdateHistoryEvent = (
+    eventId: number,
+    body: { listenedSec?: number; completed?: boolean; status?: 'started' | 'meaningful' | 'completed' | 'skipped' }
+  ): { ok: boolean; statusCode: number; payload: Record<string, unknown> } => {
+    if (!Number.isInteger(eventId) || eventId <= 0) {
+      return { ok: false, statusCode: 400, payload: { error: 'Invalid eventId' } };
+    }
+    const existing = db
+      .prepare('SELECT id, listened_sec, completed, status FROM listening_history WHERE id = ?')
+      .get(eventId) as { id: number; listened_sec: number; completed: number; status: string } | undefined;
+    if (!existing) {
+      return { ok: false, statusCode: 404, payload: { error: 'History event not found' } };
+    }
+    const nextSec = Math.max(existing.listened_sec || 1, Math.round(Number(body.listenedSec || 0)));
+    const nextCompleted = body.completed || body.status === 'completed' || existing.completed ? 1 : 0;
+    const nextStatus = nextCompleted
+      ? 'completed'
+      : body.status === 'skipped' || body.status === 'meaningful'
+        ? body.status
+        : existing.status === 'meaningful' || nextSec >= 15
+          ? 'meaningful'
+          : existing.status || 'started';
+    db.prepare('UPDATE listening_history SET listened_sec = ?, completed = ?, status = ?, estimated = 0, updated_at = ? WHERE id = ?').run(
+      nextSec,
+      nextCompleted,
+      nextStatus,
+      new Date().toISOString(),
+      eventId
+    );
+    return { ok: true, statusCode: 200, payload: { updated: true, stats: getListeningStats(db) } };
+  };
+
+  app.patch('/api/history/event/:eventId', (req, res) => {
+    const out = handleUpdateHistoryEvent(Number(req.params.eventId), (req.body || {}) as Record<string, unknown>);
+    res.status(out.statusCode).json(out.payload);
+  });
+
+  // POST variant compatible with navigator.sendBeacon on app/tab close
+  app.post('/api/history/flush', (req, res) => {
+    const settings = getSettings(db);
+    if (settings.pauseHistoryRecording) {
+      res.json({ ok: true, skipped: true });
+      return;
+    }
+    const body = (req.body || {}) as {
+      eventId?: number | null;
+      trackId?: string;
+      listenedSec?: number;
+      completed?: boolean;
+      status?: 'started' | 'meaningful' | 'completed' | 'skipped';
+      sessionId?: string;
+      expectedDurationSec?: number;
+    };
+    if (body.eventId && Number.isInteger(body.eventId) && body.eventId > 0) {
+      const out = handleUpdateHistoryEvent(body.eventId, body);
+      res.status(out.statusCode).json(out.payload);
+      return;
+    }
+    if (body.trackId && Number(body.listenedSec || 0) >= 1) {
+      const now = new Date().toISOString();
+      const exists = db.prepare('SELECT id, title, artist, album, genre, duration_sec FROM tracks WHERE id = ?').get(body.trackId) as
+        | { id: string; title: string; artist: string; album: string; genre: string; duration_sec: number }
+        | undefined;
+      if (exists) {
+        const sec = Math.max(1, Math.round(Number(body.listenedSec || 0)));
+        const st = body.status || (body.completed ? 'completed' : sec >= 15 ? 'meaningful' : 'skipped');
+        const info = db
+          .prepare(
+            `INSERT INTO listening_history
+              (track_id, played_at, listened_sec, completed, session_id, expected_duration_sec, status, estimated, updated_at,
+               title_snapshot, artist_snapshot, album_snapshot, genre_snapshot)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            body.trackId,
+            now,
+            sec,
+            st === 'completed' ? 1 : 0,
+            String(body.sessionId || ''),
+            Number(body.expectedDurationSec || exists.duration_sec || 0),
+            st,
+            now,
+            exists.title,
+            exists.artist,
+            exists.album,
+            exists.genre
+          );
+        if (st !== 'skipped') {
+          db.prepare('UPDATE tracks SET play_count = play_count + 1, last_played_at = ? WHERE id = ?').run(now, body.trackId);
+        }
+        res.json({ ok: true, eventId: Number(info.lastInsertRowid) });
+        return;
+      }
+    }
+    res.json({ ok: true });
   });
 
   app.delete('/api/history', (_req, res) => {
     db.exec('DELETE FROM listening_history;');
     db.exec('UPDATE tracks SET play_count = 0, last_played_at = NULL;');
     res.json({ cleared: true, stats: getListeningStats(db), tracks: getAllTracks(db) });
+  });
+
+  // --- Podcasts API (RSS 2.0 / Atom, Apple Podcasts Directory, Downloads & Resume Progress) ---
+  app.get('/api/podcasts/library', (_req, res) => {
+    res.json({
+      shows: getPodcastShows(db, true),
+      allCachedShows: getPodcastShows(db, false).slice(0, 24),
+      continueListening: getContinueListeningEpisodes(db, 12),
+      latestEpisodes: getFollowedLatestEpisodes(db, 40, 0),
+      downloads: getDownloadedPodcastEpisodes(db),
+      categories: PODCAST_GENRE_CATEGORIES,
+    });
+  });
+
+  app.get('/api/podcasts/discover', async (req, res) => {
+    const settings = getSettings(db);
+    const category = req.query.category ? String(req.query.category) : undefined;
+    const subscribed = getPodcastShows(db, true);
+    const subSet = new Set(subscribed.map((s) => s.id));
+    const markSub = <T extends { id: string }>(list: T[]) =>
+      list.map((item) => ({ ...item, followed: subSet.has(item.id) }));
+
+    if (!settings.onlineProvidersEnabled) {
+      res.json({
+        offlineMode: true,
+        categories: [],
+        activeCategory: { id: 'technology', label: 'Technology', query: '', genreId: 0 },
+        featured: [],
+        trending: [],
+        categoryShows: [],
+        following: subscribed,
+        continueListening: podcastContinueItems(),
+        message: 'Online providers are disabled in Privacy settings.',
+      });
+      return;
+    }
+
+    try {
+      const data = await getPodcastDiscoveryHome(category);
+      res.json({
+        offlineMode: false,
+        categories: data.categories,
+        activeCategory: data.activeCategory,
+        featured: markSub(data.featured),
+        trending: markSub(data.trending),
+        categoryShows: markSub(data.categoryShows),
+        following: subscribed,
+        continueListening: podcastContinueItems(),
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to load podcast discovery right now.',
+      });
+    }
+  });
+
+  app.get('/api/podcasts/search', async (req, res) => {
+    const q = String(req.query.q || '').trim();
+    if (!q) {
+      res.json({ shows: [] });
+      return;
+    }
+    try {
+      const shows = await searchPodcastShows(q, { limit: 20 });
+      const subSet = new Set(getPodcastShows(db, true).map((s) => s.id));
+      res.json({ shows: shows.map((s) => ({ ...s, followed: subSet.has(s.id) })) });
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Podcast search failed.' });
+    }
+  });
+
+  app.get('/api/podcasts/continue', (_req, res) => {
+    res.json({ items: podcastContinueItems() });
+  });
+
+  app.post('/api/podcasts/progress', (req, res) => {
+    const body = (req.body || {}) as {
+      episodeId?: string;
+      positionSec?: number;
+      durationSec?: number;
+      completed?: boolean;
+    };
+    if (!body.episodeId) {
+      res.status(400).json({ error: 'episodeId is required.' });
+      return;
+    }
+    const updated = savePodcastEpisodeProgress(
+      db,
+      String(body.episodeId),
+      Number(body.positionSec || 0),
+      Boolean(body.completed)
+    );
+    if (!updated) {
+      res.status(404).json({ error: 'Podcast episode not found.' });
+      return;
+    }
+    res.json({ ok: true, episode: updated, continueListening: podcastContinueItems() });
+  });
+
+  app.post('/api/podcasts/feed', async (req, res) => {
+    const settings = getSettings(db);
+    const { feedUrl, subscribe, fallbackArtworkUrl } = (req.body || {}) as {
+      feedUrl?: string;
+      subscribe?: boolean;
+      fallbackArtworkUrl?: string;
+    };
+    const rawUrl = String(feedUrl || '').trim();
+    if (!rawUrl) {
+      res.status(400).json({ error: 'RSS feed URL is required.' });
+      return;
+    }
+    if (!settings.onlineProvidersEnabled) {
+      res.status(403).json({ error: 'Online providers are disabled in Privacy settings.' });
+      return;
+    }
+
+    const existing = getPodcastShowByFeedUrl(db, rawUrl);
+    try {
+      const fetched = await fetchAndParsePodcastFeed(rawUrl, {
+        etag: existing?.etag,
+        lastModified: existing?.lastModified,
+      });
+      if (fetched.feed) {
+        if (!fetched.feed.artworkUrl && fallbackArtworkUrl) {
+          fetched.feed.artworkUrl = String(fallbackArtworkUrl);
+        }
+        const { showId } = upsertPodcastShowAndEpisodes(db, fetched.feed, {
+          followed: subscribe ? true : undefined,
+          etag: fetched.etag,
+          lastModified: fetched.lastModified,
+        });
+        const detail = getPodcastShowDetail(db, showId, 200, 0);
+        res.json({ show: detail.show, episodes: detail.episodes });
+        return;
+      }
+      if (existing) {
+        if (subscribe) setPodcastShowFollow(db, existing.id, true);
+        const detail = getPodcastShowDetail(db, existing.id, 200, 0);
+        res.json({ show: detail.show, episodes: detail.episodes });
+        return;
+      }
+      res.status(422).json({ error: 'Could not parse podcast episodes from this feed.' });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to load podcast RSS feed.',
+      });
+    }
+  });
+
+  app.post('/api/podcasts/shows/:id/subscribe', (req, res) => {
+    const showId = String(req.params.id || '').trim();
+    if (!showId) {
+      res.status(400).json({ error: 'Show id is required.' });
+      return;
+    }
+    const subscribed = Boolean(req.body?.subscribed);
+    const show = setPodcastShowFollow(db, showId, subscribed);
+    if (!show) {
+      res.status(404).json({ error: 'Podcast show not found.' });
+      return;
+    }
+    res.json({ showId, subscribed, following: getPodcastShows(db, true) });
+  });
+
+  app.get('/api/podcasts/shows/:id', async (req, res) => {
+    const limit = Math.max(10, Math.min(200, Number(req.query.limit || 40)));
+    const offset = Math.max(0, Number(req.query.offset || 0));
+    const feedUrlParam = req.query.feedUrl ? String(req.query.feedUrl).trim() : '';
+    const forceRefresh = req.query.refresh === '1';
+
+    if (feedUrlParam) {
+      if (!getSettings(db).onlineProvidersEnabled) {
+        const existing = getPodcastShowByFeedUrl(db, feedUrlParam);
+        if (existing) {
+          res.json(getPodcastShowDetail(db, existing.id, limit, offset));
+          return;
+        }
+        res.status(403).json({ error: 'Online providers are disabled in Privacy settings.' });
+        return;
+      }
+      const existing = getPodcastShowByFeedUrl(db, feedUrlParam);
+      try {
+        const fetched = await fetchAndParsePodcastFeed(feedUrlParam, {
+          etag: forceRefresh ? undefined : existing?.etag,
+          lastModified: forceRefresh ? undefined : existing?.lastModified,
+        });
+        if (fetched.feed) {
+          const { showId } = upsertPodcastShowAndEpisodes(db, fetched.feed, {
+            etag: fetched.etag,
+            lastModified: fetched.lastModified,
+          });
+          res.json(getPodcastShowDetail(db, showId, limit, offset));
+          return;
+        }
+      } catch {
+        // fall through to whatever is cached
+      }
+      if (existing) {
+        res.json(getPodcastShowDetail(db, existing.id, limit, offset));
+        return;
+      }
+      res.status(502).json({ error: 'Unable to load show episodes.' });
+      return;
+    }
+
+    const detail = getPodcastShowDetail(db, req.params.id, limit, offset);
+    if (!detail.show) {
+      res.status(404).json({ error: 'Podcast show not found' });
+      return;
+    }
+    res.json(detail);
+  });
+
+  app.post('/api/podcasts/subscribe', async (req, res) => {
+    const settings = getSettings(db);
+    const { feedUrl, follow, artworkFallback, titleFallback, authorFallback } = (req.body || {}) as {
+      feedUrl?: string;
+      follow?: boolean;
+      artworkFallback?: string;
+      titleFallback?: string;
+      authorFallback?: string;
+    };
+    const rawUrl = String(feedUrl || '').trim();
+    if (!rawUrl) {
+      res.status(400).json({ error: 'feedUrl is required' });
+      return;
+    }
+
+    const existing = getPodcastShowByFeedUrl(db, rawUrl);
+    if (!settings.onlineProvidersEnabled) {
+      if (existing) {
+        const updated = follow !== undefined ? setPodcastShowFollow(db, existing.id, follow) : existing;
+        res.json({
+          ...getPodcastShowDetail(db, existing.id, 40, 0),
+          show: updated,
+          offlineMode: true,
+        });
+        return;
+      }
+      res.status(403).json({ error: 'Online providers are disabled in Privacy settings.' });
+      return;
+    }
+
+    try {
+      const fetched = await fetchAndParsePodcastFeed(rawUrl, {
+        etag: existing?.etag,
+        lastModified: existing?.lastModified,
+      });
+      if (fetched.notModified && existing) {
+        if (follow !== undefined) {
+          setPodcastShowFollow(db, existing.id, follow);
+        }
+        res.json({
+          ...getPodcastShowDetail(db, existing.id, 40, 0),
+          notModified: true,
+          newEpisodesCount: 0,
+        });
+        return;
+      }
+      if (!fetched.feed) {
+        throw new Error('Podcast feed returned no parseable episodes.');
+      }
+      if (!fetched.feed.artworkUrl && artworkFallback) {
+        fetched.feed.artworkUrl = artworkFallback;
+      }
+      if (fetched.feed.title === 'Untitled Podcast' && titleFallback) {
+        fetched.feed.title = titleFallback;
+      }
+      if (fetched.feed.author === 'Unknown Host' && authorFallback) {
+        fetched.feed.author = authorFallback;
+      }
+      const { showId, newEpisodesCount } = upsertPodcastShowAndEpisodes(db, fetched.feed, {
+        followed: follow,
+        etag: fetched.etag,
+        lastModified: fetched.lastModified,
+      });
+      res.json({
+        ...getPodcastShowDetail(db, showId, 40, 0),
+        newEpisodesCount,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to parse podcast feed URL.',
+      });
+    }
+  });
+
+  app.post('/api/podcasts/shows/:id/follow', (req, res) => {
+    const show = setPodcastShowFollow(db, req.params.id, Boolean(req.body?.followed ?? true));
+    if (!show) {
+      res.status(404).json({ error: 'Podcast show not found' });
+      return;
+    }
+    res.json({ show, shows: getPodcastShows(db, true) });
+  });
+
+  app.post('/api/podcasts/shows/:id/refresh', async (req, res) => {
+    const settings = getSettings(db);
+    const existing = getPodcastShowById(db, req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Podcast show not found' });
+      return;
+    }
+    if (!settings.onlineProvidersEnabled) {
+      res.status(403).json({ error: 'Online providers are disabled in Privacy settings.' });
+      return;
+    }
+    try {
+      const fetched = await fetchAndParsePodcastFeed(existing.feedUrl, {
+        etag: existing.etag,
+        lastModified: existing.lastModified,
+      });
+      if (fetched.notModified || !fetched.feed) {
+        res.json({ ...getPodcastShowDetail(db, existing.id, 40, 0), notModified: true, newEpisodesCount: 0 });
+        return;
+      }
+      const { newEpisodesCount } = upsertPodcastShowAndEpisodes(db, fetched.feed, {
+        etag: fetched.etag,
+        lastModified: fetched.lastModified,
+      });
+      res.json({ ...getPodcastShowDetail(db, existing.id, 40, 0), newEpisodesCount });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to refresh podcast feed.' });
+    }
+  });
+
+  app.get('/api/podcasts/followed/latest', (req, res) => {
+    const limit = Math.max(10, Math.min(100, Number(req.query.limit || 40)));
+    const offset = Math.max(0, Number(req.query.offset || 0));
+    res.json(getFollowedLatestEpisodes(db, limit, offset));
+  });
+
+  app.post('/api/podcasts/episodes/:id/progress', (req, res) => {
+    const body = (req.body || {}) as { positionSec?: number; completed?: boolean };
+    const updated = savePodcastEpisodeProgress(
+      db,
+      req.params.id,
+      Number(body.positionSec || 0),
+      body.completed
+    );
+    if (!updated) {
+      res.status(404).json({ error: 'Podcast episode not found' });
+      return;
+    }
+    res.json({ ok: true, episode: updated, continueListening: getContinueListeningEpisodes(db, 12) });
+  });
+
+  app.post('/api/podcasts/episodes/:id/download', async (req, res) => {
+    const ep = getPodcastEpisodeById(db, req.params.id);
+    if (!ep) {
+      res.status(404).json({ error: 'Podcast episode not found' });
+      return;
+    }
+    if (ep.downloaded && ep.localFilePath && fs.existsSync(ep.localFilePath)) {
+      res.json({ ok: true, episode: ep, alreadyDownloaded: true });
+      return;
+    }
+    setPodcastDownloadState(db, ep.id, { status: 'downloading', progressPct: 5, error: null });
+    const queued = getPodcastEpisodeById(db, ep.id);
+    res.json({ ok: true, episode: queued });
+
+    void downloadPodcastEpisodeFile(ep.audioUrl, PODCAST_DOWNLOADS_DIR, ep.id, (pct) => {
+      setPodcastDownloadState(db, ep.id, { status: 'downloading', progressPct: pct });
+    })
+      .then((result) => {
+        setPodcastDownloadState(db, ep.id, {
+          status: 'completed',
+          progressPct: 100,
+          filePath: result.filePath,
+          fileSizeBytes: result.fileSizeBytes,
+          error: null,
+        });
+      })
+      .catch((err) => {
+        setPodcastDownloadState(db, ep.id, {
+          status: 'failed',
+          progressPct: 0,
+          error: err instanceof Error ? err.message : 'Download failed',
+        });
+      });
+  });
+
+  app.delete('/api/podcasts/episodes/:id/download', (req, res) => {
+    const ep = getPodcastEpisodeById(db, req.params.id);
+    if (!ep) {
+      res.status(404).json({ error: 'Podcast episode not found' });
+      return;
+    }
+    if (ep.localFilePath && isPathConfined(PODCAST_DOWNLOADS_DIR, ep.localFilePath, path.sep)) {
+      try {
+        if (fs.existsSync(ep.localFilePath)) fs.unlinkSync(ep.localFilePath);
+      } catch {
+        // ignore
+      }
+    }
+    setPodcastDownloadState(db, ep.id, { status: 'none' });
+    res.json({ ok: true, episode: getPodcastEpisodeById(db, ep.id) });
+  });
+
+  app.get('/api/podcasts/episodes/:id/local-audio', (req, res) => {
+    const ep = getPodcastEpisodeById(db, req.params.id);
+    if (!ep || !ep.downloaded || !ep.localFilePath) {
+      res.status(404).json({ error: 'Downloaded episode audio not found' });
+      return;
+    }
+    if (!isPathConfined(PODCAST_DOWNLOADS_DIR, ep.localFilePath, path.sep) || !fs.existsSync(ep.localFilePath)) {
+      res.status(404).json({ error: 'Local podcast file missing' });
+      return;
+    }
+    const stat = fs.statSync(ep.localFilePath);
+    const total = stat.size;
+    const contentType = ep.mimeType || 'audio/mpeg';
+    const range = req.headers.range;
+    if (range) {
+      const m = /^bytes=(\d+)-(\d*)$/.exec(range);
+      if (m) {
+        const start = Number(m[1]);
+        const end = m[2] ? Math.min(Number(m[2]), total - 1) : total - 1;
+        if (start < total && end >= start) {
+          res.writeHead(206, {
+            'Content-Range': `bytes ${start}-${end}/${total}`,
+            'Accept-Ranges': 'bytes',
+            'Content-Length': String(end - start + 1),
+            'Content-Type': contentType,
+          });
+          fs.createReadStream(ep.localFilePath, { start, end }).pipe(res);
+          return;
+        }
+      }
+    }
+    res.writeHead(200, {
+      'Content-Length': String(total),
+      'Content-Type': contentType,
+      'Accept-Ranges': 'bytes',
+    });
+    fs.createReadStream(ep.localFilePath).pipe(res);
+  });
+
+  app.get('/api/podcasts/episodes/:id/stream', async (req, res) => {
+    const ep = getPodcastEpisodeById(db, req.params.id);
+    if (!ep) {
+      res.status(404).json({ error: 'Podcast episode not found' });
+      return;
+    }
+    // Serve locally downloaded copy instantly if present
+    if (ep.downloaded && ep.localFilePath && fs.existsSync(ep.localFilePath)) {
+      res.redirect(302, `/api/podcasts/episodes/${encodeURIComponent(ep.id)}/local-audio`);
+      return;
+    }
+    try {
+      const { response: upstream } = await openSafePodcastAudioStream(
+        ep.audioUrl,
+        typeof req.headers.range === 'string' ? req.headers.range : undefined
+      );
+      if (!upstream.ok && upstream.status !== 206) {
+        res.status(upstream.status || 502).json({ error: 'Upstream episode stream failed' });
+        return;
+      }
+      const headers: Record<string, string> = {
+        'Content-Type': upstream.headers.get('content-type') || ep.mimeType || 'audio/mpeg',
+        'Accept-Ranges': upstream.headers.get('accept-ranges') || 'bytes',
+      };
+      const cl = upstream.headers.get('content-length');
+      const cr = upstream.headers.get('content-range');
+      if (cl) headers['Content-Length'] = cl;
+      if (cr) headers['Content-Range'] = cr;
+      res.writeHead(upstream.status, headers);
+      if (!upstream.body) {
+        res.end();
+        return;
+      }
+      const reader = upstream.body.getReader();
+      let closed = false;
+      req.on('close', () => {
+        closed = true;
+        void reader.cancel().catch(() => {});
+      });
+      while (!closed) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value && !res.writableEnded) {
+          res.write(Buffer.from(value));
+        }
+      }
+      if (!res.writableEnded) res.end();
+    } catch (err) {
+      if (!res.headersSent) {
+        res.status(502).json({ error: err instanceof Error ? err.message : 'Unable to stream podcast episode' });
+      }
+    }
   });
 
   // --- Audio Lab Presets ---
@@ -3348,6 +4973,18 @@ export const ErrorOverlay = class {};
   syncFolderWatchers();
 
   return await new Promise((resolve, reject) => {
+    try {
+      if (getSettings(db).onlineProvidersEnabled) {
+        prewarmProviderConnections();
+        void loadDiscoverTabFresh('home').catch(() => {});
+        setTimeout(() => {
+          void loadDiscoverTabFresh('explore').catch(() => {});
+          void loadDiscoverTabFresh('charts').catch(() => {});
+        }, 900);
+      }
+    } catch {
+      // ignore prewarm failures
+    }
     const server = app.listen(requestedPort, bindHost, () => {
       const addr = server.address();
       const actualPort = typeof addr === 'object' && addr ? addr.port : requestedPort;

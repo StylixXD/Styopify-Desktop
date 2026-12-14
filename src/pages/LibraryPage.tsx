@@ -13,15 +13,23 @@ import {
   Upload,
 } from 'lucide-react';
 import { formatDuration } from '../core/queueLogic';
+import {
+  extractArtistTokens,
+  formatTrackTechSummary,
+  groupTracksByAlbum,
+  groupTracksByArtist,
+} from '../core/libraryGrouping';
 import type { NavPage, Track, WatchedFolder } from '../core/types';
 import { TrackArtwork } from '../components/TrackArtwork';
 import { ToggleSwitch } from '../components/ToggleSwitch';
+import { TrackPlayingIndicator } from '../components/TrackPlayingIndicator';
 
 interface LibraryPageProps {
   mode: Extract<NavPage, 'songs' | 'albums' | 'artists' | 'liked' | 'folders'>;
   tracks: Track[];
   folders: WatchedFolder[];
   currentTrackId: string | null;
+  isPlaying?: boolean;
   accentColor: string;
   scanning: boolean;
   scanMessage: string | null;
@@ -41,6 +49,7 @@ interface LibraryTrackRowProps {
   track: Track;
   index: number;
   isCurrent: boolean;
+  isPlaying: boolean;
   accentColor: string;
   onPlay: (trackId: string) => void;
   onToggleLike: (track: Track) => void;
@@ -53,6 +62,7 @@ const LibraryTrackRow = memo(function LibraryTrackRow({
   track,
   index,
   isCurrent,
+  isPlaying,
   accentColor,
   onPlay,
   onToggleLike,
@@ -67,7 +77,7 @@ const LibraryTrackRow = memo(function LibraryTrackRow({
       }`}
     >
       <td className="py-2.5 pl-4 pr-2 font-mono-tabular text-xs text-[var(--styopify-text-muted)]">
-        {index + 1}
+        {isCurrent ? <TrackPlayingIndicator isPlaying={isPlaying} color={accentColor} /> : index + 1}
       </td>
       <td className="py-2.5 px-2">
         <button
@@ -100,7 +110,7 @@ const LibraryTrackRow = memo(function LibraryTrackRow({
         {track.album}
       </td>
       <td className="py-2.5 px-2 text-xs font-mono-tabular text-[var(--styopify-text-muted)] hidden lg:table-cell whitespace-nowrap">
-        {track.format} · {(track.sampleRate / 1000).toFixed(1)}kHz
+        {formatTrackTechSummary(track)}
       </td>
       <td className="py-2.5 px-2 text-right font-mono-tabular text-xs text-[var(--styopify-text-muted)]">
         {formatDuration(track.durationSec)}
@@ -166,6 +176,7 @@ export function LibraryPage({
   tracks,
   folders,
   currentTrackId,
+  isPlaying = false,
   accentColor,
   scanning,
   scanMessage,
@@ -232,10 +243,14 @@ export function LibraryPage({
       list = list.filter((t) => t.genre === genreFilter);
     }
     if (mode === 'albums' && selectedGroup) {
-      list = list.filter((t) => t.album === selectedGroup);
+      const targetKey = selectedGroup.trim().toLowerCase();
+      list = list.filter((t) => ((t.album || '').trim() || 'Single').toLowerCase() === targetKey);
     }
     if (mode === 'artists' && selectedGroup) {
-      list = list.filter((t) => t.artist === selectedGroup);
+      const targetKey = selectedGroup.trim().toLowerCase();
+      list = list.filter((t) =>
+        extractArtistTokens(t.artist).some((tok) => tok.toLowerCase() === targetKey)
+      );
     }
     list.sort((a, b) => {
       if (sortBy === 'artist') return a.artist.localeCompare(b.artist);
@@ -247,48 +262,9 @@ export function LibraryPage({
     return list;
   }, [tracks, mode, genreFilter, selectedGroup, sortBy]);
 
-  const albums = useMemo(() => {
-    const map = new Map<string, { name: string; artist: string; artworkUrl: string; accent: string; count: number; tracks: Track[] }>();
-    for (const t of tracks) {
-      const existing = map.get(t.album);
-      if (existing) {
-        existing.count++;
-        existing.tracks.push(t);
-      } else {
-        map.set(t.album, {
-          name: t.album,
-          artist: t.artist,
-          artworkUrl: t.artworkUrl,
-          accent: t.accentColor,
-          count: 1,
-          tracks: [t],
-        });
-      }
-    }
-    return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));
-  }, [tracks]);
+  const albums = useMemo(() => groupTracksByAlbum(tracks), [tracks]);
 
-  const artists = useMemo(() => {
-    const map = new Map<string, { name: string; artworkUrl: string; accent: string; count: number; albums: Set<string>; tracks: Track[] }>();
-    for (const t of tracks) {
-      const existing = map.get(t.artist);
-      if (existing) {
-        existing.count++;
-        existing.albums.add(t.album);
-        existing.tracks.push(t);
-      } else {
-        map.set(t.artist, {
-          name: t.artist,
-          artworkUrl: t.artworkUrl,
-          accent: t.accentColor,
-          count: 1,
-          albums: new Set([t.album]),
-          tracks: [t],
-        });
-      }
-    }
-    return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));
-  }, [tracks]);
+  const artists = useMemo(() => groupTracksByArtist(tracks), [tracks]);
 
   const totalStorageMb = useMemo(
     () => (tracks.reduce((acc, t) => acc + t.fileSize, 0) / (1024 * 1024)).toFixed(1),
@@ -300,7 +276,7 @@ export function LibraryPage({
     albums: 'Albums',
     artists: 'Artists',
     liked: 'Liked Music',
-    folders: 'Local Folders & File Manager',
+    folders: 'Your music folders',
   };
 
   return (
@@ -324,7 +300,7 @@ export function LibraryPage({
         <div>
           <h1 className="font-display text-2xl font-semibold">{titleByMode[mode]}</h1>
           <p className="text-xs text-[var(--styopify-text-muted)] mt-1 font-mono-tabular">
-            {visibleTracks.length} tracks · {totalStorageMb} MB indexed locally in SQLite
+            {visibleTracks.length} tracks · {totalStorageMb} MB in your library
           </p>
         </div>
 
@@ -435,57 +411,85 @@ export function LibraryPage({
         </div>
       )}
 
-      {/* Folders & Storage Management View */}
+      {/* Folders & Library Management View */}
       {mode === 'folders' && (
         <section className="space-y-4">
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {folders.map((folder) => (
-              <div key={folder.id} className="styopify-card p-5 space-y-3">
-                <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="text-sm font-semibold flex items-center gap-2">
-                      <FolderSync size={16} style={{ color: accentColor }} />
-                      {folder.label}
+          {folders.length === 0 ? (
+            <div className="styopify-card p-6 text-center space-y-2">
+              <div className="text-sm font-medium">No music folders connected yet</div>
+              <p className="text-xs text-[var(--styopify-text-muted)]">
+                Add a folder or import local audio files to build your offline collection.
+              </p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {folders.map((folder) => (
+                <div key={folder.id} className="styopify-card p-5 space-y-3">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-sm font-semibold flex items-center gap-2">
+                        <FolderSync size={16} style={{ color: accentColor }} />
+                        <span className="truncate">{folder.label}</span>
+                      </div>
+                      <div className="text-xs text-[var(--styopify-text-muted)] mt-1">
+                        {folder.trackCount} {folder.trackCount === 1 ? 'song' : 'songs'}
+                      </div>
                     </div>
-                    <div className="text-xs font-mono-tabular text-[var(--styopify-text-muted)] truncate mt-1">
-                      {folder.path}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2.5 text-xs shrink-0">
-                    <span className="text-[var(--styopify-text-muted)]">Monitor</span>
-                    <ToggleSwitch
-                      size="sm"
-                      checked={folder.watchEnabled}
-                      onChange={(checked) => void onToggleFolderWatch(folder.id, checked)}
-                      ariaLabel={`Monitor ${folder.label}`}
-                    />
-                    {onRemoveFolder && folder.id !== 'folder-default' && (
+                    <div className="flex items-center gap-2.5 text-xs shrink-0">
                       <button
                         type="button"
-                        onClick={() => void onRemoveFolder(folder.id)}
-                        aria-label={`Remove watched folder ${folder.label}`}
-                        title="Remove folder from library"
-                        className="p-1.5 text-[var(--styopify-text-muted)] hover:text-red-400 rounded transition-colors"
+                        onClick={() => void onRescanLibrary()}
+                        disabled={scanning}
+                        className="px-2.5 py-1 rounded bg-[var(--styopify-surface-elevated)] text-[var(--styopify-text)] hover:opacity-90 disabled:opacity-50"
                       >
-                        <Trash2 size={14} />
+                        Rescan
                       </button>
-                    )}
+                      <span className="text-[var(--styopify-text-muted)]">Watch</span>
+                      <ToggleSwitch
+                        size="sm"
+                        checked={folder.watchEnabled}
+                        onChange={(checked) => void onToggleFolderWatch(folder.id, checked)}
+                        ariaLabel={`Monitor ${folder.label}`}
+                      />
+                      {onRemoveFolder && folder.id !== 'folder-default' && (
+                        <button
+                          type="button"
+                          onClick={() => void onRemoveFolder(folder.id)}
+                          aria-label={`Remove watched folder ${folder.label}`}
+                          title="Remove folder from library"
+                          className="p-1.5 text-[var(--styopify-text-muted)] hover:text-red-400 rounded transition-colors"
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      )}
+                    </div>
                   </div>
+                  <details className="advanced-details">
+                    <summary>Folder details</summary>
+                    <div className="advanced-details__body space-y-1 text-[11px] text-[var(--styopify-text-muted)]">
+                      <div className="font-mono-tabular break-all">{folder.path}</div>
+                      <div>
+                        Last scanned:{' '}
+                        {folder.lastScannedAt
+                          ? new Date(folder.lastScannedAt).toLocaleString([], {
+                              dateStyle: 'medium',
+                              timeStyle: 'short',
+                            })
+                          : 'Not scanned yet'}
+                      </div>
+                    </div>
+                  </details>
                 </div>
-                <div className="text-xs text-[var(--styopify-text-muted)] font-mono-tabular">
-                  {folder.trackCount} indexed files · Last scan:{' '}
-                  {folder.lastScannedAt ? new Date(folder.lastScannedAt).toLocaleTimeString() : 'Never'}
-                </div>
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          )}
 
-          <div className="styopify-card p-5 space-y-2">
-            <h2 className="text-sm font-semibold">Supported Formats &amp; Local-First Storage</h2>
-            <p className="text-xs text-[var(--styopify-text-muted)] leading-relaxed">
-              Choose <strong>Index in Place</strong> to reference existing folders without duplicating audio files, or <strong>Copy to Library</strong> to store managed copies inside Styopify. Supported formats: MP3, FLAC, WAV, M4A, AAC, OGG Vorbis, Opus, AIFF, ALAC, and WebM audio.
+          <details className="advanced-details">
+            <summary>Import options &amp; supported formats</summary>
+            <p className="advanced-details__body text-xs text-[var(--styopify-text-muted)] leading-relaxed">
+              Choose <strong>Index in Place</strong> to reference existing folders without duplicating audio files, or <strong>Copy to Library</strong> to keep managed copies inside Styopify. Supported formats: MP3, FLAC, WAV, M4A, AAC, OGG Vorbis, Opus, AIFF, ALAC, and WebM audio.
             </p>
-          </div>
+          </details>
         </section>
       )}
 
@@ -503,28 +507,36 @@ export function LibraryPage({
             </button>
           )}
           {!selectedGroup && (
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4">
+            <div className="discovery-grid">
               {albums.map((alb) => (
-                <button
-                  key={alb.name}
-                  type="button"
-                  onClick={() => setSelectedGroup(alb.name)}
-                  className="styopify-card p-3.5 text-left hover:bg-[var(--styopify-surface-elevated)]/70 styopify-transition space-y-2.5"
-                >
-                  <TrackArtwork
-                    src={alb.artworkUrl}
-                    alt={alb.name}
-                    accent={alb.accent}
-                    className="w-full aspect-square"
-                    iconSize={32}
-                  />
-                  <div>
-                    <div className="text-sm font-semibold truncate">{alb.name}</div>
-                    <div className="text-xs text-[var(--styopify-text-muted)] truncate">
-                      {alb.artist} · {alb.count} {alb.count === 1 ? 'track' : 'tracks'}
-                    </div>
-                  </div>
-                </button>
+                <article key={alb.key} className="discovery-card discovery-card--tile">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedGroup(alb.name)}
+                    className="discovery-card__play"
+                  >
+                    <span className="discovery-card__art">
+                      <TrackArtwork
+                        src={alb.artworkUrl}
+                        alt={alb.name}
+                        accent={alb.accent}
+                        className="w-full h-full"
+                        iconSize={32}
+                      />
+                      <span className="discovery-card__play-icon" aria-hidden="true">
+                        <Play size={18} fill="currentColor" />
+                      </span>
+                    </span>
+                    <span className="discovery-card__copy">
+                      <span className="discovery-card__title" title={alb.name}>
+                        {alb.name}
+                      </span>
+                      <span className="discovery-card__artist" title={alb.artist}>
+                        {alb.artist} · {alb.count} {alb.count === 1 ? 'song' : 'songs'}
+                      </span>
+                    </span>
+                  </button>
+                </article>
               ))}
             </div>
           )}
@@ -545,25 +557,25 @@ export function LibraryPage({
             </button>
           )}
           {!selectedGroup && (
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3.5">
               {artists.map((art) => (
                 <button
-                  key={art.name}
+                  key={art.key}
                   type="button"
                   onClick={() => setSelectedGroup(art.name)}
-                  className="styopify-card p-4 text-left hover:bg-[var(--styopify-surface-elevated)]/70 styopify-transition flex items-center gap-3.5"
+                  className="p-3.5 text-left rounded-[var(--styopify-radius)] hover:bg-[var(--styopify-surface)] styopify-transition flex items-center gap-3.5"
                 >
                   <TrackArtwork
                     src={art.artworkUrl}
                     alt={art.name}
                     accent={art.accent}
-                    className="w-14 h-14"
+                    className="w-14 h-14 rounded-full"
                     iconSize={22}
                   />
                   <div className="min-w-0">
                     <div className="text-sm font-semibold truncate">{art.name}</div>
                     <div className="text-xs text-[var(--styopify-text-muted)]">
-                      {art.count} tracks · {art.albums.size} {art.albums.size === 1 ? 'album' : 'albums'}
+                      {art.count} {art.count === 1 ? 'song' : 'songs'} · {art.albums.size} {art.albums.size === 1 ? 'album' : 'albums'}
                     </div>
                   </div>
                 </button>
@@ -674,6 +686,7 @@ export function LibraryPage({
                       track={track}
                       index={idx}
                       isCurrent={track.id === currentTrackId}
+                      isPlaying={isPlaying}
                       accentColor={accentColor}
                       onPlay={(id) => onPlayTrack(id, visibleTracks.map((t) => t.id))}
                       onToggleLike={onToggleLike}

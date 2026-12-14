@@ -1,3 +1,4 @@
+import type { DatabaseSync } from 'node:sqlite';
 import {
   rankLyricsCandidates,
   type LyricsCandidateInput,
@@ -12,18 +13,39 @@ import type {
   LyricsProviderAttempt,
   MultiLyricsResult,
 } from '../../core/types';
+import {
+  deletePersistentLyricsCacheKey,
+  getPersistentLyricsCache,
+  upsertPersistentLyricsCache,
+} from '../db';
 import { fetchYtMusicLyrics } from './innertube';
 
 const USER_AGENT = 'Styopify/1.2.0';
 
 interface CachedLyricsEntry {
-  result: MultiLyricsResult;
+  status: 'hit' | 'not-found';
+  result?: MultiLyricsResult;
+  attempts: LyricsProviderAttempt[];
   expiresAt: number;
 }
 
 const LYRICS_CACHE = new Map<string, CachedLyricsEntry>();
-const LYRICS_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+const lyricsInFlight = new Map<
+  string,
+  Promise<{ ok: boolean; result?: MultiLyricsResult; attempts: LyricsProviderAttempt[]; error?: string }>
+>();
+const LYRICS_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours memory cache
+const LYRICS_PERSISTENT_HIT_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days verified match
+const LYRICS_NEGATIVE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 1 week genuine not-found (never 429/timeout)
+// "Synced-only" misses are retried sooner: upstream databases add timings over time.
+const LYRICS_SYNCED_NEGATIVE_TTL_MS = 30 * 60 * 1000; // 30 minutes
 const LYRICS_CACHE_MAX = 300;
+
+function isSyncedLyricsResult(result: MultiLyricsResult | undefined | null): boolean {
+  if (!result) return false;
+  if (result.timing) return result.timing !== 'plain';
+  return result.synced === true;
+}
 
 export function clearLyricsCache(): number {
   const count = LYRICS_CACHE.size;
@@ -42,6 +64,7 @@ function buildCacheKey(params: {
   isrc?: string;
   videoId?: string;
   preferWordSync?: boolean;
+  syncedOnly?: boolean;
 }): string {
   return [
     params.title.trim().toLowerCase(),
@@ -50,6 +73,7 @@ function buildCacheKey(params: {
     params.videoId || '',
     params.durationSec ? Math.round(params.durationSec / 3) : '',
     params.preferWordSync ? 'ws' : 'ln',
+    params.syncedOnly ? 'so' : 'any',
   ].join('|');
 }
 
@@ -120,6 +144,7 @@ interface ProviderRawHit {
   matchedDurationSec?: number;
   matchedIsrc?: string;
   matchedVideoId?: string;
+  metadataVerified?: boolean;
   language?: string;
   attribution?: string;
   sourceUrl?: string;
@@ -217,6 +242,7 @@ async function tryYouLyPlus(
         matchedArtist: data.metadata?.artist || artist,
         matchedAlbum: data.metadata?.album,
         matchedDurationSec: data.metadata?.duration || durationSec,
+        metadataVerified: Boolean(data.metadata?.title || data.metadata?.artist),
         language: data.metadata?.language,
         attribution: data.metadata?.source ? `YouLyPlus (${data.metadata.source})` : 'YouLyPlus',
         sourceUrl: base,
@@ -253,6 +279,7 @@ async function tryBetterLyrics(
     matchedArtist: artist,
     matchedAlbum: cleanAlbum,
     matchedDurationSec: durationSec,
+    metadataVerified: false,
     attribution: 'Better Lyrics (TTML)',
     sourceUrl: 'https://better-lyrics.boidu.dev',
     providerReliability: 9,
@@ -483,6 +510,103 @@ async function tryLrcLib(
     attribution: 'LRCLIB',
     sourceUrl: 'https://lrclib.net',
     providerReliability: 8,
+  };
+}
+
+/**
+ * 6. LastWave Lyrics (clashgram.org) — optional word-sync provider.
+ *
+ * Young community catalog with genuinely useful word timings, but variable
+ * latency and coverage, so it runs late in the plan, with a short timeout and
+ * strict duration validation. Attribution is required by its API terms.
+ */
+async function tryLastWave(
+  title: string,
+  artist: string,
+  album?: string,
+  durationSec?: number,
+  isrc?: string,
+  videoId?: string
+): Promise<ProviderRawHit | null> {
+  const qs = new URLSearchParams({ title, artist });
+  if (album) qs.set('album', album);
+  if (durationSec && durationSec > 20) {
+    qs.set('duration', String(Math.round(durationSec)));
+    qs.set('tolerance', '12');
+  }
+  if (isrc) qs.set('isrc', isrc);
+  if (videoId) qs.set('yt_id', videoId);
+
+  const res = await safeFetch(`https://clashgram.org/v1/lyrics?${qs.toString()}`, {
+    timeoutMs: 3800,
+    retryOnce: false,
+  });
+  if (!res.ok || !res.data || typeof res.data !== 'object') return null;
+
+  const data = res.data as {
+    title?: string;
+    artist?: string;
+    album?: string;
+    durationMs?: number;
+    syncType?: string;
+    source?: string;
+    lines?: Array<{
+      start?: number;
+      end?: number;
+      text?: string;
+      isBg?: boolean;
+      words?: Array<{ text?: string; start?: number; end?: number }>;
+    }>;
+  };
+  const lines = Array.isArray(data.lines) ? data.lines : [];
+  if (lines.length === 0) return null;
+
+  // Reject mismatched recordings: LastWave can return a live/remix version.
+  if (
+    durationSec &&
+    durationSec > 20 &&
+    data.durationMs &&
+    data.durationMs > 0 &&
+    Math.abs(data.durationMs / 1000 - durationSec) > 15
+  ) {
+    return null;
+  }
+
+  let hasWords = false;
+  const serialized = lines
+    .map((line) => {
+      const start = typeof line.start === 'number' && Number.isFinite(line.start) ? line.start : null;
+      const text = typeof line.text === 'string' ? line.text.trim() : '';
+      if (start === null || (!text && !(line.words && line.words.length))) return '';
+      const words = (line.words || []).filter(
+        (w) => typeof w.start === 'number' && typeof w.text === 'string' && w.text.trim()
+      );
+      let body = text;
+      if (words.length > 0) {
+        hasWords = true;
+        body = words.map((w) => `<${fmtLrcMs(w.start as number)}>${w.text}`).join('');
+        if (line.isBg) body = `[bg]${body}`;
+      }
+      return `[${fmtLrcMs(start)}]${body}`;
+    })
+    .filter(Boolean)
+    .join('\n');
+
+  if (!serialized.trim()) return null;
+
+  return {
+    format: hasWords ? 'elrc' : 'lrc',
+    rawContent: serialized,
+    matchedTitle: data.title || title,
+    matchedArtist: data.artist || artist,
+    matchedAlbum: data.album || album,
+    matchedDurationSec: data.durationMs ? data.durationMs / 1000 : undefined,
+    matchedIsrc: isrc,
+    matchedVideoId: videoId,
+    metadataVerified: Boolean(data.title && data.artist),
+    attribution: 'LastWave Lyrics · clashgram.org',
+    sourceUrl: 'https://clashgram.org',
+    providerReliability: 7,
   };
 }
 
@@ -954,6 +1078,7 @@ async function tryYouTubeCaptions(
     matchedTitle: title,
     matchedArtist: artist,
     matchedVideoId: videoId,
+    metadataVerified: false,
     language: chosen.lang,
     attribution:
       chosen.kind === 'asr' ? 'YouTube Auto-Captions' : `YouTube Subtitles (${chosen.lang})`,
@@ -973,13 +1098,27 @@ async function tryLyricsOvh(title: string, artist: string): Promise<ProviderRawH
     rawContent: text,
     matchedTitle: title,
     matchedArtist: artist,
+    metadataVerified: false,
     attribution: 'Lyrics.ovh',
     sourceUrl: 'https://lyrics.ovh',
     providerReliability: 4,
   };
 }
 
+const WAVE1_PROVIDERS = new Set([
+  'YouLyPlus',
+  'LyricsPlus',
+  'Better Lyrics',
+  'Unison',
+  'LrcRed',
+  'LRCLIB',
+  'SimpMusic',
+  'SimpMusic Lyrics',
+]);
+const WAVE3_FALLBACK_PROVIDERS = new Set(['LastWave', 'YouTube Lyrics', 'YouTube Captions', 'Lyrics.ovh']);
+
 export async function fetchMultiProviderLyrics(params: {
+  db?: DatabaseSync;
   title: string;
   artist: string;
   album?: string;
@@ -990,6 +1129,8 @@ export async function fetchMultiProviderLyrics(params: {
   enabledProviders?: Record<string, boolean>;
   preferWordSync?: boolean;
   preferOriginalLang?: boolean;
+  /** Reject plain-text results so callers can upgrade plain lyrics to a timed version. */
+  syncedOnly?: boolean;
   forceRefresh?: boolean;
 }): Promise<{ ok: boolean; result?: MultiLyricsResult; attempts: LyricsProviderAttempt[]; error?: string }> {
   const cleanedTitle = cleanTrackTitleForLyrics(params.title) || params.title.trim();
@@ -1002,234 +1143,450 @@ export async function fetchMultiProviderLyrics(params: {
     isrc: params.isrc,
     videoId: params.videoId,
     preferWordSync: params.preferWordSync,
+    syncedOnly: params.syncedOnly,
   });
 
-  if (!params.forceRefresh) {
-    const cached = LYRICS_CACHE.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) {
-      return {
-        ok: true,
-        attempts: cached.result.attempts,
-        result: { ...cached.result, cached: true },
-      };
+  if (params.forceRefresh) {
+    LYRICS_CACHE.delete(cacheKey);
+    if (params.db) deletePersistentLyricsCacheKey(params.db, cacheKey);
+  } else {
+    const memCached = LYRICS_CACHE.get(cacheKey);
+    if (memCached && memCached.expiresAt > Date.now()) {
+      if (
+        memCached.status === 'hit' &&
+        memCached.result &&
+        (!params.syncedOnly || isSyncedLyricsResult(memCached.result))
+      ) {
+        return {
+          ok: true,
+          attempts: memCached.result.attempts,
+          result: { ...memCached.result, cached: true },
+        };
+      }
+      if (memCached.status === 'not-found') {
+        return {
+          ok: false,
+          attempts: memCached.attempts,
+          error: 'No lyrics found (cached recent negative lookup).',
+        };
+      }
     }
-  }
 
-  const defaultOrder = [
-    'YouLyPlus',
-    'Better Lyrics',
-    'Unison',
-    'LrcRed',
-    'LRCLIB',
-    'SimpMusic',
-    'NetEase',
-    'QQ Music',
-    'KuGou',
-    'Deezer',
-    'YouTube Lyrics',
-    'YouTube Captions',
-    'Lyrics.ovh',
-  ];
-  const baseOrder = params.providerOrder.length > 0 ? params.providerOrder : defaultOrder;
-  const order = Array.from(new Set([...baseOrder, ...defaultOrder]));
-  const enabledMap = params.enabledProviders || {};
-
-  const attempts: LyricsProviderAttempt[] = [];
-  const rawCandidates: LyricsCandidateInput[] = [];
-
-  // Run providers in bounded parallel batches (concurrency 5) so response stays crisp
-  const CONCURRENCY = 5;
-  for (let i = 0; i < order.length; i += CONCURRENCY) {
-    const batch = order.slice(i, i + CONCURRENCY);
-    await Promise.allSettled(
-      batch.map(async (name, offset) => {
-        const providerIndex = i + offset;
-        if (name === 'Local LRC') {
-          attempts.push({
-            provider: name,
-            status: 'skipped',
-            latencyMs: 0,
-            detail: 'Checked locally before online providers',
-          });
-          return;
-        }
-        if (enabledMap[name] === false) {
-          attempts.push({
-            provider: name,
-            status: 'skipped',
-            latencyMs: 0,
-            detail: 'Disabled in Lyrics settings',
-          });
-          return;
-        }
-
-        const start = Date.now();
-        try {
-          let hit: ProviderRawHit | null = null;
-          if (name === 'YouLyPlus' || name === 'LyricsPlus') {
-            hit =
-              (await tryYouLyPlus(cleanedTitle, cleanArtist, params.durationSec)) ||
-              (cleanedTitle !== params.title
-                ? await tryYouLyPlus(params.title, params.artist, params.durationSec)
-                : null);
-          } else if (name === 'Better Lyrics') {
-            hit = await tryBetterLyrics(cleanedTitle, cleanArtist, params.album, params.durationSec);
-          } else if (name === 'Unison') {
-            hit = await tryUnison(cleanedTitle, cleanArtist, params.album, params.durationSec, params.videoId);
-          } else if (name === 'LrcRed') {
-            hit = await tryLrcRed(cleanedTitle, cleanArtist, params.isrc);
-          } else if (name === 'LRCLIB') {
-            hit =
-              (await tryLrcLib(cleanedTitle, cleanArtist, params.album, params.durationSec)) ||
-              (cleanedTitle !== params.title
-                ? await tryLrcLib(params.title, params.artist, params.album, params.durationSec)
-                : null);
-          } else if (name === 'SimpMusic' || name === 'SimpMusic Lyrics') {
-            if (!params.videoId) {
-              attempts.push({ provider: name, status: 'skipped', latencyMs: 0, detail: 'Requires video ID' });
-              return;
-            }
-            hit = await trySimpMusic(cleanedTitle, cleanArtist, params.videoId);
-          } else if (name === 'KuGou') {
-            hit = await tryKuGou(cleanedTitle, cleanArtist, params.durationSec);
-          } else if (name === 'NetEase') {
-            hit = await tryNetEase(cleanedTitle, cleanArtist, params.durationSec);
-          } else if (name === 'QQ Music') {
-            hit = await tryQQMusic(cleanedTitle, cleanArtist, params.durationSec);
-          } else if (name === 'Deezer') {
-            hit = await tryDeezer(cleanedTitle, cleanArtist, params.durationSec);
-          } else if (name === 'YouTube Lyrics') {
-            if (!params.videoId) {
-              attempts.push({ provider: name, status: 'skipped', latencyMs: 0, detail: 'Requires video ID' });
-              return;
-            }
-            const yt = await fetchYtMusicLyrics(params.videoId);
-            if (yt.lyricsRaw) {
-              hit = {
-                format: 'plain',
-                rawContent: yt.lyricsRaw,
-                matchedTitle: cleanedTitle,
-                matchedArtist: cleanArtist,
-                matchedVideoId: params.videoId,
-                attribution: 'YouTube Music Lyrics',
-                providerReliability: 6,
+    if (params.db) {
+      const sqlRow = getPersistentLyricsCache(params.db, cacheKey);
+      if (sqlRow) {
+        if (sqlRow.status === 'hit' && sqlRow.payloadJson) {
+          try {
+            const parsedResult = JSON.parse(sqlRow.payloadJson) as MultiLyricsResult;
+            if (!params.syncedOnly || isSyncedLyricsResult(parsedResult)) {
+              LYRICS_CACHE.set(cacheKey, {
+                status: 'hit',
+                result: parsedResult,
+                attempts: parsedResult.attempts,
+                expiresAt: Date.now() + LYRICS_CACHE_TTL_MS,
+              });
+              return {
+                ok: true,
+                attempts: parsedResult.attempts,
+                result: { ...parsedResult, cached: true },
               };
             }
-          } else if (name === 'YouTube Captions') {
-            if (!params.videoId) {
-              attempts.push({ provider: name, status: 'skipped', latencyMs: 0, detail: 'Requires video ID' });
-              return;
+            // Plain cached lyrics cannot satisfy a synced-only upgrade request.
+            // Fall through and query upstream providers for a timed version.
+          } catch {
+            // Fall through if corrupted cache JSON
+          }
+        } else if (sqlRow.status === 'not-found') {
+          const prevAttempts = (() => {
+            try {
+              return JSON.parse(sqlRow.payloadJson || '[]') as LyricsProviderAttempt[];
+            } catch {
+              return [];
             }
-            hit = await tryYouTubeCaptions(cleanedTitle, cleanArtist, params.videoId);
-          } else if (name === 'Lyrics.ovh') {
-            hit = await tryLyricsOvh(cleanedTitle, cleanArtist);
-          } else {
-            attempts.push({ provider: name, status: 'skipped', latencyMs: 0, detail: 'Unknown provider' });
+          })();
+          LYRICS_CACHE.set(cacheKey, {
+            status: 'not-found',
+            attempts: prevAttempts,
+            expiresAt: Math.min(Date.now() + LYRICS_CACHE_TTL_MS, sqlRow.expiresAtMs),
+          });
+          return {
+            ok: false,
+            attempts: prevAttempts,
+            error: 'No lyrics matched recently across enabled providers.',
+          };
+        }
+      }
+    }
+  }
+
+  // Coalesce concurrent requests for the exact same track identity
+  const existingInFlight = !params.forceRefresh ? lyricsInFlight.get(cacheKey) : undefined;
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+
+  const execPromise = (async (): Promise<{
+    ok: boolean;
+    result?: MultiLyricsResult;
+    attempts: LyricsProviderAttempt[];
+    error?: string;
+  }> => {
+    const defaultOrder = [
+      'YouLyPlus',
+      'Better Lyrics',
+      'Unison',
+      'LrcRed',
+      'LRCLIB',
+      'SimpMusic',
+      'NetEase',
+      'QQ Music',
+      'KuGou',
+      'Deezer',
+      'LastWave',
+      'YouTube Lyrics',
+      'YouTube Captions',
+      'Lyrics.ovh',
+    ];
+    const baseOrder = params.providerOrder.length > 0 ? params.providerOrder : defaultOrder;
+    const order = Array.from(new Set([...baseOrder, ...defaultOrder]));
+    const enabledMap = params.enabledProviders || {};
+
+    const attempts: LyricsProviderAttempt[] = [];
+    const rawCandidates: LyricsCandidateInput[] = [];
+    let hadTransientNetworkFailure = false;
+
+    const querySingleProvider = async (name: string, providerIndex: number): Promise<void> => {
+      if (name === 'Local LRC') {
+        attempts.push({
+          provider: name,
+          status: 'skipped',
+          latencyMs: 0,
+          detail: 'Checked locally before online providers',
+        });
+        return;
+      }
+      if (enabledMap[name] === false) {
+        attempts.push({
+          provider: name,
+          status: 'skipped',
+          latencyMs: 0,
+          detail: 'Disabled in Lyrics settings',
+        });
+        return;
+      }
+
+      const start = Date.now();
+      try {
+        let hit: ProviderRawHit | null = null;
+        if (name === 'YouLyPlus' || name === 'LyricsPlus') {
+          hit =
+            (await tryYouLyPlus(cleanedTitle, cleanArtist, params.durationSec)) ||
+            (cleanedTitle !== params.title
+              ? await tryYouLyPlus(params.title, params.artist, params.durationSec)
+              : null);
+        } else if (name === 'Better Lyrics') {
+          hit = await tryBetterLyrics(cleanedTitle, cleanArtist, params.album, params.durationSec);
+        } else if (name === 'Unison') {
+          hit = await tryUnison(cleanedTitle, cleanArtist, params.album, params.durationSec, params.videoId);
+        } else if (name === 'LrcRed') {
+          hit = await tryLrcRed(cleanedTitle, cleanArtist, params.isrc);
+        } else if (name === 'LRCLIB') {
+          hit =
+            (await tryLrcLib(cleanedTitle, cleanArtist, params.album, params.durationSec)) ||
+            (cleanedTitle !== params.title
+              ? await tryLrcLib(params.title, params.artist, params.album, params.durationSec)
+              : null);
+        } else if (name === 'SimpMusic' || name === 'SimpMusic Lyrics') {
+          if (!params.videoId) {
+            attempts.push({ provider: name, status: 'skipped', latencyMs: 0, detail: 'Requires video ID' });
             return;
           }
-
-          const latencyMs = Date.now() - start;
-          if (hit && hit.rawContent.trim()) {
-            rawCandidates.push({
-              provider: name,
-              providerIndex,
-              ...hit,
-            });
-            attempts.push({
-              provider: name,
-              status: 'matched',
-              latencyMs,
-              detail: `Returned ${hit.format.toUpperCase()} candidate`,
-            });
-          } else {
-            attempts.push({
-              provider: name,
-              status: 'not-found',
-              latencyMs,
-              detail: 'No matching lyrics returned',
-            });
+          hit = await trySimpMusic(cleanedTitle, cleanArtist, params.videoId);
+        } else if (name === 'KuGou') {
+          hit = await tryKuGou(cleanedTitle, cleanArtist, params.durationSec);
+        } else if (name === 'NetEase') {
+          hit = await tryNetEase(cleanedTitle, cleanArtist, params.durationSec);
+        } else if (name === 'QQ Music') {
+          hit = await tryQQMusic(cleanedTitle, cleanArtist, params.durationSec);
+        } else if (name === 'Deezer') {
+          hit = await tryDeezer(cleanedTitle, cleanArtist, params.durationSec);
+        } else if (name === 'LastWave') {
+          hit = await tryLastWave(
+            cleanedTitle,
+            cleanArtist,
+            params.album,
+            params.durationSec,
+            params.isrc,
+            params.videoId
+          );
+        } else if (name === 'YouTube Lyrics') {
+          if (!params.videoId) {
+            attempts.push({ provider: name, status: 'skipped', latencyMs: 0, detail: 'Requires video ID' });
+            return;
           }
-        } catch (err) {
+          const yt = await fetchYtMusicLyrics(params.videoId);
+          if (yt.lyricsRaw) {
+            hit = {
+              format: 'plain',
+              rawContent: yt.lyricsRaw,
+              matchedTitle: cleanedTitle,
+              matchedArtist: cleanArtist,
+              matchedVideoId: params.videoId,
+              metadataVerified: true,
+              attribution: 'YouTube Music Lyrics',
+              providerReliability: 6,
+            };
+          }
+        } else if (name === 'YouTube Captions') {
+          if (!params.videoId) {
+            attempts.push({ provider: name, status: 'skipped', latencyMs: 0, detail: 'Requires video ID' });
+            return;
+          }
+          hit = await tryYouTubeCaptions(cleanedTitle, cleanArtist, params.videoId);
+        } else if (name === 'Lyrics.ovh') {
+          hit = await tryLyricsOvh(cleanedTitle, cleanArtist);
+        } else {
+          attempts.push({ provider: name, status: 'skipped', latencyMs: 0, detail: 'Unknown provider' });
+          return;
+        }
+
+        const latencyMs = Date.now() - start;
+        if (hit && hit.rawContent.trim()) {
+          rawCandidates.push({
+            provider: name,
+            providerIndex,
+            ...hit,
+          });
           attempts.push({
             provider: name,
-            status: 'error',
-            latencyMs: Date.now() - start,
-            detail: err instanceof Error ? err.message : 'Request failed',
+            status: 'matched',
+            latencyMs,
+            detail: `Returned ${hit.format.toUpperCase()} candidate`,
+          });
+        } else {
+          attempts.push({
+            provider: name,
+            status: 'not-found',
+            latencyMs,
+            detail: 'No matching lyrics returned',
           });
         }
-      })
-    );
-  }
-
-  const ranked = rankLyricsCandidates(
-    {
-      title: params.title,
-      artist: params.artist,
-      album: params.album,
-      durationSec: params.durationSec,
-      isrc: params.isrc,
-      videoId: params.videoId,
-      preferWordSync: params.preferWordSync !== false,
-      preferOriginalLang: params.preferOriginalLang !== false,
-    },
-    rawCandidates
-  );
-
-  const winner = ranked[0];
-  if (winner) {
-    const candidateSummaries: LyricsCandidateSummary[] = ranked.slice(0, 8).map((r) => ({
-      provider: r.candidate.provider,
-      matchedTitle: r.candidate.matchedTitle || params.title,
-      matchedArtist: r.candidate.matchedArtist || params.artist,
-      matchedAlbum: r.candidate.matchedAlbum,
-      matchedDurationSec: r.candidate.matchedDurationSec,
-      timing: r.document.timing,
-      format: r.candidate.format,
-      score: Math.round(r.totalScore),
-      identityScore: Math.round(r.identityScore),
-      attribution: r.document.attribution || r.candidate.attribution,
-      sourceUrl: r.document.sourceUrl || r.candidate.sourceUrl,
-      lyricsRaw: r.serializedLrc,
-    }));
-
-    const result: MultiLyricsResult = {
-      provider: winner.candidate.provider,
-      synced: winner.document.timing !== 'plain',
-      wordSynced: winner.document.timing === 'word' || winner.document.timing === 'syllable',
-      timing: winner.document.timing,
-      lyricsRaw: winner.serializedLrc,
-      attribution: winner.document.attribution || winner.candidate.attribution || winner.candidate.provider,
-      sourceUrl: winner.document.sourceUrl || winner.candidate.sourceUrl,
-      matchedTitle: winner.candidate.matchedTitle || params.title,
-      matchedArtist: winner.candidate.matchedArtist || params.artist,
-      identityConfidence: winner.identityConfidence,
-      cached: false,
-      candidates: candidateSummaries,
-      attempts,
+      } catch (err) {
+        hadTransientNetworkFailure = true;
+        attempts.push({
+          provider: name,
+          status: 'error',
+          latencyMs: Date.now() - start,
+          detail: err instanceof Error ? err.message : 'Request failed',
+        });
+      }
     };
 
-    const hasLyricsText = result.lyricsRaw.trim().length > 0;
-    const isConfidentMatch =
-      winner.identityConfidence === 'exact' ||
-      winner.identityConfidence === 'high' ||
-      winner.identityScore >= 60;
+    // Progressive Bounded Waves respecting user provider order:
+    // Wave 1: Top <= 4 enabled priority synced providers
+    // Wave 2: Remaining enabled synced providers (skipped early if Wave 1 already found high-confidence word-sync)
+    // Wave 3: Plain-text & caption fallbacks (only queried if Waves 1+2 yielded zero verified synced matches)
+    const activeEntries = order.map((name, providerIndex) => ({ name, providerIndex }));
+    const wave1: typeof activeEntries = [];
+    const wave2: typeof activeEntries = [];
+    const wave3: typeof activeEntries = [];
 
-    if (hasLyricsText && isConfidentMatch) {
-      if (LYRICS_CACHE.size >= LYRICS_CACHE_MAX) {
-        const oldestKey = LYRICS_CACHE.keys().next().value;
-        if (oldestKey) LYRICS_CACHE.delete(oldestKey);
+    for (const entry of activeEntries) {
+      if (WAVE3_FALLBACK_PROVIDERS.has(entry.name)) {
+        wave3.push(entry);
+      } else if (WAVE1_PROVIDERS.has(entry.name) && wave1.length < 4 && enabledMap[entry.name] !== false) {
+        wave1.push(entry);
+      } else {
+        wave2.push(entry);
       }
-      LYRICS_CACHE.set(cacheKey, { result, expiresAt: Date.now() + LYRICS_CACHE_TTL_MS });
     }
 
-    return { ok: true, attempts, result };
-  }
+    const rankCurrent = () =>
+      rankLyricsCandidates(
+        {
+          title: params.title,
+          artist: params.artist,
+          album: params.album,
+          durationSec: params.durationSec,
+          isrc: params.isrc,
+          videoId: params.videoId,
+          preferWordSync: params.preferWordSync !== false,
+          preferOriginalLang: params.preferOriginalLang !== false,
+        },
+        rawCandidates
+      );
 
-  return {
-    ok: false,
-    attempts,
-    error: `No lyrics matched across ${attempts.filter((a) => a.status !== 'skipped').length} enabled providers.`,
-  };
+    // Run bounded batch helper (max 4 concurrent per batch)
+    const runBoundedWave = async (entries: typeof activeEntries) => {
+      for (let i = 0; i < entries.length; i += 4) {
+        await Promise.allSettled(
+          entries.slice(i, i + 4).map((e) => querySingleProvider(e.name, e.providerIndex))
+        );
+      }
+    };
+
+    await runBoundedWave(wave1);
+    let ranked = rankCurrent();
+    const wave1HasStrongWordSync =
+      ranked[0] &&
+      (ranked[0].document.timing === 'syllable' || ranked[0].document.timing === 'word') &&
+      ranked[0].identityScore >= 260 &&
+      ranked[0].identityConfidence !== 'low' as string;
+
+    if (!wave1HasStrongWordSync && wave2.length > 0) {
+      await runBoundedWave(wave2);
+      ranked = rankCurrent();
+    } else if (wave1HasStrongWordSync) {
+      for (const e of wave2) {
+        attempts.push({
+          provider: e.name,
+          status: 'skipped',
+          latencyMs: 0,
+          detail: 'Skipped after Wave 1 high-confidence word-sync hit',
+        });
+      }
+    }
+
+    const hasVerifiedSynced = Boolean(
+      ranked[0] && ranked[0].document.timing !== 'plain' && ranked[0].identityScore >= 180
+    );
+    if (params.syncedOnly) {
+      for (const e of wave3) {
+        attempts.push({
+          provider: e.name,
+          status: 'skipped',
+          latencyMs: 0,
+          detail: 'Skipped: synced-only upgrade request',
+        });
+      }
+    } else if (!hasVerifiedSynced && wave3.length > 0) {
+      await runBoundedWave(wave3);
+      ranked = rankCurrent();
+    } else if (hasVerifiedSynced) {
+      for (const e of wave3) {
+        attempts.push({
+          provider: e.name,
+          status: 'skipped',
+          latencyMs: 0,
+          detail: 'Skipped after verified synced lyrics match',
+        });
+      }
+    }
+
+    // A synced-only request may never fall back to plain text, otherwise
+    // callers looping on plain lyrics would never converge to the timed version.
+    const eligible = params.syncedOnly
+      ? ranked.filter((entry) => entry.document.timing !== 'plain')
+      : ranked;
+    const winner = eligible[0];
+    if (winner) {
+      const candidateSummaries: LyricsCandidateSummary[] = eligible.slice(0, 8).map((r) => ({
+        provider: r.candidate.provider,
+        matchedTitle: r.candidate.matchedTitle || params.title,
+        matchedArtist: r.candidate.matchedArtist || params.artist,
+        matchedAlbum: r.candidate.matchedAlbum,
+        matchedDurationSec: r.candidate.matchedDurationSec,
+        timing: r.document.timing,
+        format: r.candidate.format,
+        score: Math.round(r.totalScore),
+        identityScore: Math.round(r.identityScore),
+        attribution: r.document.attribution || r.candidate.attribution,
+        sourceUrl: r.document.sourceUrl || r.candidate.sourceUrl,
+        lyricsRaw: r.serializedLrc,
+      }));
+
+      const result: MultiLyricsResult = {
+        provider: winner.candidate.provider,
+        synced: winner.document.timing !== 'plain',
+        wordSynced: winner.document.timing === 'word' || winner.document.timing === 'syllable',
+        timing: winner.document.timing,
+        lyricsRaw: winner.serializedLrc,
+        attribution: winner.document.attribution || winner.candidate.attribution || winner.candidate.provider,
+        sourceUrl: winner.document.sourceUrl || winner.candidate.sourceUrl,
+        matchedTitle: winner.candidate.matchedTitle || params.title,
+        matchedArtist: winner.candidate.matchedArtist || params.artist,
+        identityConfidence: winner.identityConfidence,
+        cached: false,
+        candidates: candidateSummaries,
+        attempts,
+      };
+
+      const hasLyricsText = result.lyricsRaw.trim().length > 0;
+      const isConfidentMatch =
+        winner.identityConfidence === 'exact' ||
+        winner.identityConfidence === 'high' ||
+        winner.identityScore >= 60;
+
+      if (hasLyricsText && isConfidentMatch) {
+        if (LYRICS_CACHE.size >= LYRICS_CACHE_MAX) {
+          const oldestKey = LYRICS_CACHE.keys().next().value;
+          if (oldestKey) LYRICS_CACHE.delete(oldestKey);
+        }
+        LYRICS_CACHE.set(cacheKey, {
+          status: 'hit',
+          result,
+          attempts,
+          expiresAt: Date.now() + LYRICS_CACHE_TTL_MS,
+        });
+        if (params.db) {
+          upsertPersistentLyricsCache(params.db, {
+            cacheKey,
+            titleNorm: cleanedTitle.toLowerCase(),
+            artistNorm: cleanArtist.toLowerCase(),
+            isrc: params.isrc,
+            videoId: params.videoId,
+            status: 'hit',
+            provider: result.provider,
+            timing: result.timing,
+            payloadJson: JSON.stringify(result),
+            ttlMs: LYRICS_PERSISTENT_HIT_TTL_MS,
+          });
+        }
+      }
+
+      return { ok: true, attempts, result };
+    }
+
+    // Only write a negative cache record for GENUINE not-found (never 429/timeout/network failure!).
+    // Synced-only misses expire quickly because timings are added upstream over time.
+    const negativeTtlMs = params.syncedOnly ? LYRICS_SYNCED_NEGATIVE_TTL_MS : LYRICS_NEGATIVE_TTL_MS;
+    if (!hadTransientNetworkFailure && attempts.some((a) => a.status === 'not-found')) {
+      LYRICS_CACHE.set(cacheKey, {
+        status: 'not-found',
+        attempts,
+        expiresAt: Date.now() + Math.min(LYRICS_CACHE_TTL_MS, negativeTtlMs),
+      });
+      if (params.db) {
+        upsertPersistentLyricsCache(params.db, {
+          cacheKey,
+          titleNorm: cleanedTitle.toLowerCase(),
+          artistNorm: cleanArtist.toLowerCase(),
+          isrc: params.isrc,
+          videoId: params.videoId,
+          status: 'not-found',
+          payloadJson: JSON.stringify(attempts),
+          ttlMs: negativeTtlMs,
+        });
+      }
+    }
+
+    return {
+      ok: false,
+      attempts,
+      error: params.syncedOnly
+        ? `No time-synced lyrics matched across ${attempts.filter((a) => a.status !== 'skipped').length} enabled providers.`
+        : `No lyrics matched across ${attempts.filter((a) => a.status !== 'skipped').length} enabled providers.`,
+    };
+  })();
+
+  if (!params.forceRefresh) {
+    lyricsInFlight.set(cacheKey, execPromise);
+  }
+  try {
+    return await execPromise;
+  } finally {
+    lyricsInFlight.delete(cacheKey);
+  }
 }
 
 /**

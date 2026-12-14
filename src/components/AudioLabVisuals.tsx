@@ -597,7 +597,7 @@ export function TransitionStudio({
   return (
     <div className="space-y-4">
       <div
-        className="px-4 py-3.5 bg-[#1c1c1e] border border-white/10 flex items-center justify-between gap-3"
+        className="px-4 py-3.5 bg-[var(--styopify-surface)] border border-[var(--styopify-border)] flex items-center justify-between gap-3"
         style={{ borderRadius: 'var(--styopify-radius)' }}
       >
         <div>
@@ -629,10 +629,10 @@ export function TransitionStudio({
               type="button"
               onClick={() => onChangeTransitionMode(card.id)}
               aria-pressed={active}
-              className="p-4 text-left bg-[#1c1c1e] border transition-colors space-y-2.5"
+              className="p-4 text-left bg-[var(--styopify-surface)] border transition-colors space-y-2.5"
               style={{
                 borderRadius: 'var(--styopify-radius)',
-                borderColor: active ? accentColor : 'rgba(255,255,255,0.1)',
+                borderColor: active ? accentColor : 'var(--styopify-border)',
               }}
             >
               <div className="flex items-center justify-between gap-2">
@@ -641,7 +641,7 @@ export function TransitionStudio({
                   {active ? 'Active' : card.desc}
                 </span>
               </div>
-              <div className="p-2.5 bg-[#0d0d0e] border border-white/10 rounded-xl">
+              <div className="p-2.5 bg-[var(--styopify-surface-elevated)] border border-[var(--styopify-border)] rounded-xl">
                 <WaveformSvg variant={card.variant} active={active} accentColor={accentColor} />
               </div>
             </button>
@@ -654,10 +654,10 @@ export function TransitionStudio({
           type="button"
           onClick={() => onChangeTransitionMode('crossmix')}
           aria-pressed={normalizedMode === 'crossmix'}
-          className="sm:col-span-2 p-4 text-left bg-[#1c1c1e] border transition-colors space-y-2.5"
+          className="sm:col-span-2 p-4 text-left bg-[var(--styopify-surface)] border transition-colors space-y-2.5"
           style={{
             borderRadius: 'var(--styopify-radius)',
-            borderColor: normalizedMode === 'crossmix' ? accentColor : 'rgba(255,255,255,0.1)',
+            borderColor: normalizedMode === 'crossmix' ? accentColor : 'var(--styopify-border)',
           }}
         >
           <div className="flex items-center justify-between gap-2">
@@ -666,7 +666,7 @@ export function TransitionStudio({
               Extended musical outro blend ({Math.max(4, crossfadeSec)}s)
             </span>
           </div>
-          <div className="p-2.5 bg-[#0d0d0e] border border-white/10 rounded-xl">
+          <div className="p-2.5 bg-[var(--styopify-surface-elevated)] border border-[var(--styopify-border)] rounded-xl">
             <WaveformSvg variant="crossmix" active={normalizedMode === 'crossmix'} accentColor={accentColor} />
           </div>
         </button>
@@ -675,24 +675,24 @@ export function TransitionStudio({
           type="button"
           onClick={() => onChangeTransitionMode('gapless')}
           aria-pressed={normalizedMode === 'gapless'}
-          className="p-4 text-left bg-[#1c1c1e] border transition-colors space-y-2.5"
+          className="p-4 text-left bg-[var(--styopify-surface)] border transition-colors space-y-2.5"
           style={{
             borderRadius: 'var(--styopify-radius)',
-            borderColor: normalizedMode === 'gapless' ? accentColor : 'rgba(255,255,255,0.1)',
+            borderColor: normalizedMode === 'gapless' ? accentColor : 'var(--styopify-border)',
           }}
         >
           <div className="flex items-center justify-between gap-2">
             <span className="text-sm font-semibold">Gapless</span>
             <span className="text-[10px] font-mono-tabular text-[var(--styopify-text-muted)]">0.12s seamless</span>
           </div>
-          <div className="p-2.5 bg-[#0d0d0e] border border-white/10 rounded-xl">
+          <div className="p-2.5 bg-[var(--styopify-surface-elevated)] border border-[var(--styopify-border)] rounded-xl">
             <WaveformSvg variant="gapless" active={normalizedMode === 'gapless'} accentColor={accentColor} />
           </div>
         </button>
       </div>
 
       {!isOff && normalizedMode !== 'gapless' && (
-        <div className="px-4 py-3 bg-[#1c1c1e] border border-white/10 space-y-1.5" style={{ borderRadius: 'var(--styopify-radius-sm)' }}>
+        <div className="px-4 py-3 bg-[var(--styopify-surface)] border border-[var(--styopify-border)] space-y-1.5" style={{ borderRadius: 'var(--styopify-radius-sm)' }}>
           <div className="flex justify-between text-xs">
             <label htmlFor="transition-duration-slider">Transition Blend Duration</label>
             <span className="font-mono-tabular">{crossfadeSec}s</span>
@@ -712,13 +712,13 @@ export function TransitionStudio({
 
       {/* Pause, play, forward and backward transport fade card (matching Screenshot #3) */}
       <div
-        className="p-4 bg-[#1c1c1e] border border-white/10 space-y-3"
+        className="p-4 bg-[var(--styopify-surface)] border border-[var(--styopify-border)] space-y-3"
         style={{ borderRadius: 'var(--styopify-radius)' }}
       >
         <div className="text-xs font-semibold text-[var(--styopify-text-muted)]">
           Pause, play, forward and backward transitions
         </div>
-        <div className="p-3 bg-[#0d0d0e] border border-white/10 rounded-xl">
+        <div className="p-3 bg-[var(--styopify-surface-elevated)] border border-[var(--styopify-border)] rounded-xl">
           <svg viewBox="0 0 260 80" className="w-full h-16" aria-hidden="true">
             <line x1="150" y1="8" x2="150" y2="72" stroke="rgba(255,255,255,0.16)" strokeWidth="1" />
             <path
@@ -774,7 +774,7 @@ export function SoundMixerVerticalMeters({
 
   return (
     <div
-      className="p-4 bg-[#0d0d0e] border border-white/10 flex flex-col items-center justify-between gap-2"
+      className="p-4 bg-[var(--styopify-surface-elevated)] border border-[var(--styopify-border)] flex flex-col items-center justify-between gap-2"
       style={{ borderRadius: 'var(--styopify-radius-sm)' }}
     >
       <div className="text-[11px] font-semibold text-[var(--styopify-text-muted)]">Stereo Output</div>

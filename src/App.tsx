@@ -2,12 +2,19 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, type BootstrapPayload } from './api/client';
 import { audioEngine, type PlaybackSnapshot } from './audio/audioEngine';
 import { shouldTriggerAutoRadio, type PlaybackOriginContext } from './core/autoRadio';
-import { getContrastInk, hexToRgba } from './core/colorLogic';
+import {
+  extractVibrantAccentFromPixels,
+  getContrastInk,
+  hexToRgba,
+} from './core/colorLogic';
+import { romanizeLyricLine } from './core/desktopParityLogic';
 import { shouldRenderInAppFloatingBubble } from './core/floatingLyricsState';
+import { parseAnyLyricsToCanonical } from './core/lyricsEngine';
 import {
   addToQueue,
   getNextTrackId,
   getPreviousTrackId,
+  peekNextQueueTrackId,
   playNextInQueue,
   removeFromQueue,
   reorderQueue,
@@ -18,12 +25,19 @@ import {
   type PersistentShuffleBag,
   type SmartShuffleOptions,
 } from './core/smartShuffle';
+import { TrackLikeController } from './core/trackLikes';
 import { SettingsPersistenceController } from './core/settingsStore';
+import { renderGovernor } from './core/renderGovernor';
+import { applyMotionCssVariables } from './core/motionTokens';
+import { ListeningSessionTracker, type ListeningFlushPayload } from './core/listeningSessionTracker';
+import type { PlayLogPayload } from './core/statsEngine';
+import { shouldShowUpdateNotification } from './core/updaterLogic';
 import {
   DEFAULT_DISCORD_CONFIG,
   DEFAULT_SETTINGS,
   type AppSettings,
   type AudioPreset,
+  type AutoUpdateState,
   type DownloadJob,
   type ListeningStats,
   type LyricsCandidateSummary,
@@ -34,6 +48,7 @@ import {
   type PlaybackTransitionReason,
   type PlayerStyle,
   type Playlist,
+  type PodcastEpisode,
   type RepeatMode,
   type ShuffleMode,
   type StreamBitrateOption,
@@ -51,6 +66,7 @@ import { DesktopTrayMenu } from './components/DesktopTrayMenu';
 import { GlobalDropOverlay } from './components/GlobalDropOverlay';
 import { MetadataModal } from './components/MetadataModal';
 import { HomePage } from './pages/HomePage';
+import { PodcastsPage } from './pages/PodcastsPage';
 import { SearchPage } from './pages/SearchPage';
 import { DownloadsPage } from './pages/DownloadsPage';
 import { LibraryPage } from './pages/LibraryPage';
@@ -88,7 +104,7 @@ export default function App() {
   const [activePage, setActivePage] = useState<NavPage>(() => {
     try {
       const saved = window.localStorage.getItem('styopify:lastActivePage') as NavPage | null;
-      if (saved) return saved;
+      if (saved) return saved === 'albums' || saved === 'artists' ? 'songs' : saved;
     } catch {
       // ignore storage errors
     }
@@ -105,10 +121,14 @@ export default function App() {
   const [scanning, setScanning] = useState(false);
   const [scanMessage, setScanMessage] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [updaterState, setUpdaterState] = useState<AutoUpdateState | null>(null);
+  const [releaseNotesModalOpen, setReleaseNotesModalOpen] = useState(false);
 
   // Playback state
   const [currentTrackId, setCurrentTrackId] = useState<string | null>(null);
   const [activeOnlineTrack, setActiveOnlineTrack] = useState<Track | null>(null);
+  const [activePodcastTrack, setActivePodcastTrack] = useState<Track | null>(null);
+  const [playLog, setPlayLog] = useState<PlayLogPayload | null>(null);
   const [queueIds, setQueueIds] = useState<string[]>([]);
   const [volume, setVolume] = useState(0.85);
   const [muted, setMuted] = useState(false);
@@ -125,7 +145,6 @@ export default function App() {
   const playbackOriginRef = useRef<PlaybackOriginContext>('standalone');
   const [autoRadioReason, setAutoRadioReason] = useState<string | null>(null);
   const autoRadioLoadingRef = useRef(false);
-  const lyricsFetchSeqRef = useRef(0);
   const [snap, setSnap] = useState<PlaybackSnapshot>({
     isPlaying: false,
     currentTime: 0,
@@ -147,27 +166,169 @@ export default function App() {
     []
   );
 
-  const playedTrackerRef = useRef<{ trackId: string | null; recorded: boolean; startedAtSec: number }>({
-    trackId: null,
-    recorded: false,
-    startedAtSec: 0,
-  });
+// Prepared online stream URLs stay warm for this long before re-resolution.
+const PRELOAD_TTL_MS = 40 * 60 * 1000;
+const PRELOAD_CACHE_LIMIT = 64;
+
+function parseMeasuredBitrateBps(qualityLabel: string | undefined): number {
+  const m = (qualityLabel || '').match(/(\d+)\s*kbps/i);
+  if (m) {
+    const kbps = Number(m[1]);
+    if (Number.isFinite(kbps) && kbps > 0) return kbps * 1000;
+  }
+  return 0;
+}
+
+const artworkAccentCache = new Map<string, string>();
+const MAX_ARTWORK_ACCENT_CACHE = 200;
+
+async function extractDominantAccentFromArtworkUrl(url: string): Promise<string | null> {
+  const cleanUrl = url.trim();
+  if (!cleanUrl) return null;
+  const cached = artworkAccentCache.get(cleanUrl);
+  if (cached) return cached;
+
+  const isLocal = cleanUrl.startsWith('/') || cleanUrl.startsWith('data:') || cleanUrl.startsWith('blob:');
+  const fetchSrc = isLocal ? cleanUrl : `/api/artwork-proxy?url=${encodeURIComponent(cleanUrl)}`;
+
+  const loadImagePixels = (imgSrc: string): Promise<string | null> =>
+    new Promise((resolve) => {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.decoding = 'async';
+      img.onload = () => {
+        try {
+          const size = 28;
+          const canvas = document.createElement('canvas');
+          canvas.width = size;
+          canvas.height = size;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            resolve(null);
+            return;
+          }
+          ctx.drawImage(img, 0, 0, size, size);
+          const data = ctx.getImageData(0, 0, size, size).data;
+          resolve(extractVibrantAccentFromPixels(data));
+        } catch {
+          resolve(null);
+        }
+      };
+      img.onerror = () => resolve(null);
+      img.src = imgSrc;
+    });
+
+  const extracted = await loadImagePixels(fetchSrc);
+  if (extracted) {
+    if (artworkAccentCache.size >= MAX_ARTWORK_ACCENT_CACHE) {
+      const oldest = artworkAccentCache.keys().next().value;
+      if (oldest) artworkAccentCache.delete(oldest);
+    }
+    artworkAccentCache.set(cleanUrl, extracted);
+  }
+  return extracted;
+}
   const playRequestSeqRef = useRef(0);
   const prevCompletedDownloadsRef = useRef(0);
   const lastIpcTimePushRef = useRef(0);
 
+
+  const playedTrackerRef = useRef<{
+    trackId: string | null;
+    recorded: boolean;
+    completedRecorded: boolean;
+    eventId: number | null;
+    accumulatedSec: number;
+    lastTickPosSec: number | null;
+  }>({
+    trackId: null,
+    recorded: false,
+    completedRecorded: false,
+    eventId: null,
+    accumulatedSec: 0,
+    lastTickPosSec: null,
+  });
+  const likeControllerRef = useRef<TrackLikeController | null>(null);
+  if (!likeControllerRef.current) {
+    likeControllerRef.current = new TrackLikeController(
+      async (track) => {
+        if (track.sourceType === 'online') {
+          await api.upsertOnlineTrack({
+            id: track.id, title: track.title, artist: track.artist, album: track.album,
+            durationSec: track.durationSec, artworkUrl: track.artworkUrl,
+            externalId: track.externalId, format: track.format, bitrate: track.bitrate,
+          });
+        }
+        const result = await api.updateTrack(track.id, { liked: track.liked });
+        return { ...track, liked: result.track.liked };
+      },
+      (track) => {
+        setTracks(previous => previous.some(t => t.id === track.id)
+          ? previous.map(t => t.id === track.id ? { ...t, liked: track.liked } : t)
+          : [track, ...previous]);
+        setActiveOnlineTrack(previous => previous?.id === track.id ? { ...previous, liked: track.liked } : previous);
+      },
+    );
+  }
+
   const tracksById = useMemo(() => new Map(tracks.map((t) => [t.id, t])), [tracks]);
   const currentTrack = useMemo(() => {
-    if (activeOnlineTrack && activeOnlineTrack.id === currentTrackId) return activeOnlineTrack;
+    if (activePodcastTrack && activePodcastTrack.id === currentTrackId) {
+      return activePodcastTrack;
+    }
+    if (activeOnlineTrack && activeOnlineTrack.id === currentTrackId) {
+      return { ...activeOnlineTrack, liked: tracksById.get(activeOnlineTrack.id)?.liked ?? activeOnlineTrack.liked };
+    }
     return currentTrackId ? tracksById.get(currentTrackId) || null : null;
-  }, [currentTrackId, tracksById, activeOnlineTrack]);
+  }, [currentTrackId, tracksById, activeOnlineTrack, activePodcastTrack]);
+
+  // Stable mirrors for async lifecycles (lyrics retrieval, recovery, prefetch) so
+  // they never depend on the identity of a freshly rebuilt Map or Track object.
+  const currentTrackRef = useRef<Track | null>(currentTrack);
+  const tracksByIdRef = useRef(tracksById);
+  useEffect(() => {
+    currentTrackRef.current = currentTrack;
+  }, [currentTrack]);
+  useEffect(() => {
+    tracksByIdRef.current = tracksById;
+  }, [tracksById]);
+
+  const [extractedArtAccent, setExtractedArtAccent] = useState<{ artworkUrl: string; hex: string } | null>(null);
+
+  useEffect(() => {
+    const artUrl = currentTrack?.artworkUrl || '';
+    if (!settings.dynamicArtworkAccent || !artUrl) {
+      setExtractedArtAccent(null);
+      return;
+    }
+    let cancelled = false;
+    void extractDominantAccentFromArtworkUrl(artUrl).then((hex) => {
+      if (!cancelled && hex) {
+        setExtractedArtAccent({ artworkUrl: artUrl, hex });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [settings.dynamicArtworkAccent, currentTrack?.artworkUrl]);
 
   const effectiveAccent = useMemo(() => {
-    if (settings.dynamicArtworkAccent && currentTrack?.accentColor) {
-      return currentTrack.accentColor;
+    if (settings.dynamicArtworkAccent) {
+      if (currentTrack?.artworkUrl && extractedArtAccent?.artworkUrl === currentTrack.artworkUrl) {
+        return extractedArtAccent.hex;
+      }
+      if (currentTrack?.accentColor && currentTrack.accentColor !== '#e4e4e7') {
+        return currentTrack.accentColor;
+      }
     }
     return settings.accentColor;
-  }, [settings.dynamicArtworkAccent, settings.accentColor, currentTrack?.accentColor]);
+  }, [
+    settings.dynamicArtworkAccent,
+    settings.accentColor,
+    currentTrack?.artworkUrl,
+    currentTrack?.accentColor,
+    extractedArtAccent,
+  ]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -203,6 +364,8 @@ export default function App() {
     return () => clearTimeout(t);
   }, [toast]);
 
+  useEffect(() => renderGovernor.start(), []);
+
   // Apply theme, accent, WCAG-safe ink, radius, blur, motion, and typography CSS variables
   useEffect(() => {
     const root = document.documentElement;
@@ -211,6 +374,9 @@ export default function App() {
     root.classList.toggle('reduced-motion', settings.reducedMotion);
     root.classList.toggle('performance-mode', settings.performanceMode);
     root.classList.toggle('no-blur', !settings.blurEnabled || settings.performanceMode);
+    const reduced = Boolean(settings.reducedMotion || settings.performanceMode);
+    renderGovernor.setReducedMotion(reduced);
+    applyMotionCssVariables(root, reduced);
 
     const accentInk = getContrastInk(effectiveAccent);
     root.style.setProperty('--styopify-accent', effectiveAccent);
@@ -301,7 +467,7 @@ export default function App() {
 
       audioEngine.applyAudioConfig(data.settings.audioConfig);
       audioEngine.setGaplessEnabled(data.settings.gaplessPlayback);
-      audioEngine.setTransitionMode(data.settings.transitionMode || 'crossmix');
+      audioEngine.setTransitionMode(data.settings.transitionMode || DEFAULT_SETTINGS.transitionMode);
       audioEngine.setPlaybackBehaviors({
         pauseOnMute: Boolean(data.settings.pauseOnMute),
         skipSilence: Boolean(data.settings.skipSilence),
@@ -406,27 +572,122 @@ export default function App() {
     });
   }, []);
 
-  // Preload next track onto standby deck for gapless & crossfade transitions
+  // Prepare the next queue item ahead of time (user-facing "next song ready") and
+  // preload it onto the standby deck. Stream resolution is independent of the
+  // gapless/crossfade setting; the deck is only armed when a transition is on.
+  const preloadSeqRef = useRef(0);
+  const preloadedStreamMapRef = useRef<
+    Map<
+      string,
+      {
+        streamUrl: string;
+        matchedVideoId?: string;
+        backupVideoIds?: string[];
+        format?: string;
+        bitrate: StreamBitrateOption;
+        resolvedAtMs: number;
+      }
+    >
+  >(new Map());
   useEffect(() => {
+    const effectiveMode = settings.transitionMode || DEFAULT_SETTINGS.transitionMode;
     audioEngine.setGaplessEnabled(settings.gaplessPlayback);
-    audioEngine.setTransitionMode(settings.transitionMode || 'crossfade');
-    if (!settings.gaplessPlayback || !currentTrackId) {
+    audioEngine.setTransitionMode(effectiveMode);
+    if (!currentTrackId) {
       audioEngine.preloadNextTrack(null);
       return;
     }
-    const nextId = getNextTrackId(queueIds, currentTrackId, repeatMode, false);
-    if (nextId && nextId !== currentTrackId) {
-      const nextTrack = tracksById.get(nextId) || null;
-      audioEngine.preloadNextTrack(nextTrack);
-    } else {
+    const nextId = peekNextQueueTrackId({
+      queue: queueIds,
+      currentTrackId,
+      repeatMode,
+      shuffle,
+      shuffleRemainingIds: shuffleBag.remainingIds,
+    });
+    if (!nextId || (nextId === currentTrackId && repeatMode !== 'one')) {
       audioEngine.preloadNextTrack(null);
+      return;
     }
+    const nextTrack = tracksById.get(nextId) || null;
+    if (!nextTrack) {
+      audioEngine.preloadNextTrack(null);
+      return;
+    }
+    if (nextTrack.sourceType === 'local' || nextTrack.streamUrl) {
+      audioEngine.preloadNextTrack(nextTrack);
+      return;
+    }
+    const chosenBitrate = settings.streamBitrateKbps ?? 320;
+    const preResolved = preloadedStreamMapRef.current.get(nextTrack.id);
+    if (
+      preResolved &&
+      preResolved.bitrate === chosenBitrate &&
+      Date.now() - preResolved.resolvedAtMs < PRELOAD_TTL_MS
+    ) {
+      audioEngine.preloadNextTrack({
+        ...nextTrack,
+        streamUrl: preResolved.streamUrl,
+        externalId: preResolved.matchedVideoId || nextTrack.externalId,
+        backupVideoIds: preResolved.backupVideoIds,
+        format: preResolved.format || nextTrack.format,
+      });
+      return;
+    }
+    if (nextTrack.sourceType === 'online' && settings.onlineProvidersEnabled) {
+      const seq = ++preloadSeqRef.current;
+      const timer = setTimeout(() => {
+        void api
+          .resolveOnlineStream({
+            provider: (nextTrack.providerId as OnlineTrackItem['provider']) || 'spotdl',
+            title: nextTrack.title,
+            artist: nextTrack.artist,
+            durationSec: nextTrack.durationSec || undefined,
+            videoId: nextTrack.externalId,
+            encryptedMediaUrl: nextTrack.encryptedMediaUrl,
+            bitrate: chosenBitrate,
+            prefetch: true,
+          })
+          .then((resolved) => {
+            if (preloadSeqRef.current !== seq) return;
+            if (resolved.playbackMode === 'audio' && resolved.streamUrl) {
+              if (preloadedStreamMapRef.current.size >= PRELOAD_CACHE_LIMIT) {
+                const oldestKey = preloadedStreamMapRef.current.keys().next().value;
+                if (oldestKey) preloadedStreamMapRef.current.delete(oldestKey);
+              }
+              preloadedStreamMapRef.current.set(nextTrack.id, {
+                streamUrl: resolved.streamUrl,
+                matchedVideoId: resolved.matchedVideoId || nextTrack.externalId,
+                backupVideoIds: resolved.backupVideoIds,
+                format: resolved.qualityLabel || nextTrack.format,
+                bitrate: chosenBitrate,
+                resolvedAtMs: Date.now(),
+              });
+              audioEngine.preloadNextTrack({
+                ...nextTrack,
+                streamUrl: resolved.streamUrl,
+                externalId: resolved.matchedVideoId || nextTrack.externalId,
+                backupVideoIds: resolved.backupVideoIds,
+                format: resolved.qualityLabel || nextTrack.format,
+              });
+            }
+          })
+          .catch(() => {
+            // Next real selection resolves again with the full fallback chain.
+          });
+      }, 450);
+      return () => clearTimeout(timer);
+    }
+    audioEngine.preloadNextTrack(null);
   }, [
     settings.gaplessPlayback,
     settings.transitionMode,
+    settings.onlineProvidersEnabled,
+    settings.streamBitrateKbps,
     currentTrackId,
     queueIds,
     repeatMode,
+    shuffle,
+    shuffleBag.remainingIds,
     tracksById,
   ]);
 
@@ -452,7 +713,9 @@ export default function App() {
             keepPlayingWhenClosed: boolean;
             hasActiveTrack: boolean;
             isPlaying: boolean;
+            autoCheckUpdates?: boolean;
           }) => void;
+          setAutoCheckUpdates?: (enabled: boolean) => void;
         };
       }
     ).styopifyDesktop;
@@ -463,16 +726,68 @@ export default function App() {
       keepPlayingWhenClosed: settings.keepPlayingWhenClosed ?? true,
       hasActiveTrack: Boolean(currentTrack),
       isPlaying: snap.isPlaying,
+      autoCheckUpdates: settings.autoCheckUpdates !== false,
     });
+    bridge.setAutoCheckUpdates?.(settings.autoCheckUpdates !== false);
   }, [
     settings.floatingLyricsEnabled,
     settings.floatingLyricsAutoShow,
     settings.keepPlayingWhenClosed,
+    settings.autoCheckUpdates,
     currentTrack?.id,
     snap.isPlaying,
   ]);
 
-  // Sync full track/lyrics/style payload ONLY when metadata or preferences change
+  // Subscribe to Electron auto-updater events without triggering unwanted background downloads
+  useEffect(() => {
+    const bridge = (
+      window as unknown as {
+        styopifyDesktop?: {
+          getUpdaterState?: () => Promise<AutoUpdateState | null>;
+          onUpdaterStateChanged?: (cb: (state: AutoUpdateState) => void) => () => void;
+        };
+      }
+    ).styopifyDesktop;
+    if (!bridge) return;
+    let alive = true;
+    void bridge.getUpdaterState?.().then((initial) => {
+      if (alive && initial) setUpdaterState(initial);
+    });
+    const unsub = bridge.onUpdaterStateChanged?.((next) => {
+      if (alive && next) setUpdaterState(next);
+    });
+    return () => {
+      alive = false;
+      unsub?.();
+    };
+  }, []);
+
+  const floatingCanonicalPayload = useMemo(() => {
+    if (!currentTrack?.lyricsRaw) {
+      return { lines: null, romanizedLines: null, timing: 'plain' as const };
+    }
+    const parsed = parseAnyLyricsToCanonical(currentTrack.lyricsRaw);
+    const timed = parsed.lines.filter((l) => l.timeSec !== null);
+    if (timed.length === 0) {
+      return { lines: null, romanizedLines: null, timing: parsed.timing };
+    }
+    return {
+      lines: timed.map((l) => ({
+        sec: l.timeSec as number,
+        endSec: l.endSec,
+        text: l.text,
+        words: l.words?.map((w) => ({
+          startSec: w.startSec,
+          endSec: w.endSec,
+          text: w.text,
+        })) || null,
+      })),
+      romanizedLines: settings.lyricsShowRomanization ? timed.map((l) => romanizeLyricLine(l.text) || '') : null,
+      timing: parsed.timing,
+    };
+  }, [currentTrack?.id, currentTrack?.lyricsRaw, settings.lyricsShowRomanization]);
+
+  // Sync full track/lyrics/canonical/style payload ONLY when metadata or preferences change
   useEffect(() => {
     const bridge = (
       window as unknown as {
@@ -488,41 +803,61 @@ export default function App() {
       artist: currentTrack?.artist || '',
       artworkUrl: currentTrack?.artworkUrl || '',
       isPlaying: snap.isPlaying,
-      currentTime: currentTimeRef.current,
+      currentTime: audioEngine.getLivePlaybackClock().currentTime,
+      playbackRate: audioEngine.getLivePlaybackClock().playbackRate,
+      sentAtMs: Date.now(),
       duration: snap.duration || currentTrack?.durationSec || 0,
       lyricsRaw: currentTrack?.lyricsRaw || '',
+      canonicalLines: floatingCanonicalPayload.lines,
+      canonicalTiming: floatingCanonicalPayload.timing,
+      romanizedLines: floatingCanonicalPayload.romanizedLines,
       offsetMs: currentTrack?.lyricsOffsetMs || 0,
-      accentColor: settings.lyricsAccentColor || currentTrack?.accentColor || effectiveAccent,
+      accentColor: settings.lyricsAccentColor || effectiveAccent,
       opacity: settings.floatingLyricsOpacity ?? 0.92,
       radius: settings.floatingLyricsRadius ?? 22,
+      scale: settings.floatingLyricsScale || 'compact',
       shape: settings.floatingLyricsShape || 'circle',
-      dockSide: settings.floatingLyricsDockSide || 'right',
+      rtlAuto: Boolean(settings.rtlLyricsAuto),
+      showRomanization: Boolean(settings.lyricsShowRomanization),
+      hideWhenPaused: Boolean(settings.floatingLyricsHideWhenPaused),
+      locked: Boolean(settings.floatingLyricsLocked),
+      clickThrough: Boolean(settings.floatingLyricsClickThrough),
     });
   }, [
     currentTrack?.id,
     currentTrack?.title,
     currentTrack?.artist,
     currentTrack?.artworkUrl,
-    currentTrack?.accentColor,
     currentTrack?.durationSec,
     currentTrack?.lyricsRaw,
     currentTrack?.lyricsOffsetMs,
+    floatingCanonicalPayload,
     snap.isPlaying,
     snap.duration,
     settings.lyricsAccentColor,
     settings.floatingLyricsOpacity,
     settings.floatingLyricsRadius,
+    settings.floatingLyricsScale,
     settings.floatingLyricsShape,
-    settings.floatingLyricsDockSide,
+    settings.rtlLyricsAuto,
+    settings.lyricsShowRomanization,
+    settings.floatingLyricsHideWhenPaused,
+    settings.floatingLyricsLocked,
+    settings.floatingLyricsClickThrough,
     effectiveAccent,
   ]);
 
-  // Lightweight throttled time tick (max 4 Hz) to native Electron Floating Lyrics window
+  // Lightweight throttled time tick to native Electron Floating Lyrics window (instant on seek/pause/play)
+  const lastPushedFloatStateRef = useRef<{ t: number; playing: boolean }>({ t: 0, playing: false });
   useEffect(() => {
     if (!isElectronDesktop) return;
     const now = performance.now();
-    if (now - lastIpcTimePushRef.current < 250) return;
+    const liveClock = audioEngine.getLivePlaybackClock();
+    const timeJumped = Math.abs(liveClock.currentTime - lastPushedFloatStateRef.current.t) > 0.65;
+    const playingChanged = snap.isPlaying !== lastPushedFloatStateRef.current.playing;
+    if (!playingChanged && !timeJumped && now - lastIpcTimePushRef.current < 220) return;
     lastIpcTimePushRef.current = now;
+    lastPushedFloatStateRef.current = { t: liveClock.currentTime, playing: snap.isPlaying };
     const bridge = (
       window as unknown as {
         styopifyDesktop?: {
@@ -531,25 +866,37 @@ export default function App() {
       }
     ).styopifyDesktop;
     bridge?.syncFloatingLyrics?.({
-      currentTime: snap.currentTime,
+      currentTime: liveClock.currentTime,
+      playbackRate: liveClock.playbackRate,
+      sentAtMs: Date.now(),
       duration: snap.duration || currentTrack?.durationSec || 0,
       isPlaying: snap.isPlaying,
     });
   }, [isElectronDesktop, snap.currentTime, snap.duration, snap.isPlaying, currentTrack?.durationSec]);
 
-  // Keep React floatingLyricsOpen synchronized when Electron native bubble is toggled/hidden externally
+  // Keep React floatingLyricsOpen & dockSide synchronized when Electron native bubble changes
   useEffect(() => {
     const bridge = (
       window as unknown as {
         styopifyDesktop?: {
           onFloatingLyricsVisibilityChanged?: (cb: (visible: boolean) => void) => () => void;
+          onDockSideUpdate?: (cb: (side: 'left' | 'right') => void) => () => void;
         };
       }
     ).styopifyDesktop;
-    if (!bridge?.onFloatingLyricsVisibilityChanged) return;
-    return bridge.onFloatingLyricsVisibilityChanged((visible) => {
+    const unsubVis = bridge?.onFloatingLyricsVisibilityChanged?.((visible) => {
       setFloatingLyricsOpen(visible);
     });
+    const unsubDock = bridge?.onDockSideUpdate?.((side) => {
+      const currentDock = settingsControllerRef.current?.getSnapshot().floatingLyricsDockSide;
+      if ((side === 'left' || side === 'right') && currentDock !== side) {
+        void settingsControllerRef.current?.applyPatch({ floatingLyricsDockSide: side });
+      }
+    });
+    return () => {
+      unsubVis?.();
+      unsubDock?.();
+    };
   }, []);
 
   const lastPresenceSyncRef = useRef<{ trackId: string | null; pos: number; ts: number }>({
@@ -573,6 +920,10 @@ export default function App() {
         title: currentTrack?.title || '',
         artist: currentTrack?.artist || '',
         album: currentTrack?.album || '',
+        genre: currentTrack?.genre || '',
+        year: currentTrack?.year ?? null,
+        sourceType: currentTrack?.sourceType || 'local',
+        providerId: currentTrack?.providerId || '',
         artworkUrl: currentTrack?.artworkUrl || '',
         durationSec: snap.duration || currentTrack?.durationSec || 0,
         positionSec: Math.round(snap.currentTime),
@@ -588,6 +939,10 @@ export default function App() {
     currentTrack?.title,
     currentTrack?.artist,
     currentTrack?.album,
+    currentTrack?.genre,
+    currentTrack?.year,
+    currentTrack?.sourceType,
+    currentTrack?.providerId,
     currentTrack?.artworkUrl,
     currentTrack?.durationSec,
     snap.duration,
@@ -612,6 +967,10 @@ export default function App() {
         title: currentTrack.title || '',
         artist: currentTrack.artist || '',
         album: currentTrack.album || '',
+        genre: currentTrack.genre || '',
+        year: currentTrack.year ?? null,
+        sourceType: currentTrack.sourceType || 'local',
+        providerId: currentTrack.providerId || '',
         artworkUrl: currentTrack.artworkUrl || '',
         durationSec: snap.duration || currentTrack.durationSec || 0,
         positionSec: Math.round(snap.currentTime),
@@ -628,59 +987,211 @@ export default function App() {
     settings.discordConfig,
   ]);
 
-  // Refresh History & Stats from SQLite whenever user opens the History page
+  const sessionTrackerRef = useRef<ListeningSessionTracker>(new ListeningSessionTracker());
+  const podcastProgressSaveRef = useRef<{ episodeId: string | null; lastSavedAtMs: number; lastPosSec: number }>({
+    episodeId: null,
+    lastSavedAtMs: 0,
+    lastPosSec: 0,
+  });
+
+  const dispatchListeningFlush = useCallback(
+    (payload: ListeningFlushPayload | null, syncStats = false) => {
+      if (!payload || settings.pauseHistoryRecording) return;
+      if (payload.isNewRecord || payload.eventId === null) {
+        const meta = (payload.metadata || {}) as {
+          title?: string;
+          artist?: string;
+          album?: string;
+          genre?: string;
+          durationSec?: number;
+          artworkUrl?: string;
+          externalId?: string;
+        };
+        void api
+          .recordHistoryEvent(
+            payload.trackId,
+            payload.listenedSec,
+            payload.completed,
+            meta,
+            {
+              status: payload.status,
+              sessionId: payload.sessionId,
+              expectedDurationSec: payload.expectedDurationSec,
+              estimated: payload.estimated,
+            }
+          )
+          .then((res) => {
+            if (typeof res.eventId === 'number') {
+              sessionTrackerRef.current.setEventId(payload.trackId, res.eventId);
+              if (playedTrackerRef.current.trackId === payload.trackId) {
+                playedTrackerRef.current.eventId = res.eventId;
+              }
+            }
+            setStats(res.stats);
+            setTracks(res.tracks);
+            if (syncStats || activePage === 'history') {
+              void api.getStatsPlayLog().then((p) => setPlayLog(p.playLog)).catch(() => {});
+            }
+          })
+          .catch(() => {});
+      } else if (payload.eventId !== null) {
+        void api
+          .completeHistoryEvent(payload.eventId, payload.listenedSec, payload.completed, payload.status)
+          .then((res) => {
+            setStats(res.stats);
+            if (syncStats || activePage === 'history') {
+              void api.getStatsPlayLog().then((p) => setPlayLog(p.playLog)).catch(() => {});
+            }
+          })
+          .catch(() => {});
+      }
+    },
+    [settings.pauseHistoryRecording, activePage]
+  );
+
+  // Refresh History & PlayLog from SQLite whenever user opens History & Analytics page
   useEffect(() => {
     if (activePage !== 'history') return;
     void api
       .getHistoryStats()
       .then((res) => setStats(res.stats))
       .catch(() => {});
+    void api
+      .getStatsPlayLog()
+      .then((res) => setPlayLog(res.playLog))
+      .catch(() => {});
   }, [activePage]);
 
-  // Record real listening event in SQLite for BOTH local and online tracks once played >= 4 seconds
+  // Flush both active music listening session & podcast resume position reliably on app close
   useEffect(() => {
-    if (!currentTrack || !snap.isPlaying) return;
+    const flushBeforeUnload = () => {
+      const musicFlush = sessionTrackerRef.current.flush('unload');
+      if (musicFlush && !settings.pauseHistoryRecording) {
+        api.flushHistoryEventKeepalive({
+          eventId: musicFlush.eventId,
+          trackId: musicFlush.trackId,
+          listenedSec: musicFlush.listenedSec,
+          completed: musicFlush.completed,
+          status: musicFlush.status,
+          sessionId: musicFlush.sessionId,
+          expectedDurationSec: musicFlush.expectedDurationSec,
+        });
+      }
+      if (currentTrack?.isPodcast && currentTrack.podcastEpisodeId) {
+        void api.savePodcastProgress(currentTrack.podcastEpisodeId, Math.max(0, snap.currentTime), undefined, true);
+      }
+    };
+    window.addEventListener('beforeunload', flushBeforeUnload);
+    window.addEventListener('pagehide', flushBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', flushBeforeUnload);
+      window.removeEventListener('pagehide', flushBeforeUnload);
+    };
+  }, [settings.pauseHistoryRecording, currentTrack, snap.currentTime]);
+
+  // Record accurate monotonic listening seconds (ignores seek jumps) + podcast progress throttled every 5s
+  useEffect(() => {
+    if (!currentTrack) return;
+
+    // Isolated podcast resume-position tracking (never contaminates music stats)
+    if (currentTrack.isPodcast && currentTrack.podcastEpisodeId) {
+      const epId = currentTrack.podcastEpisodeId;
+      const nowMs = Date.now();
+      if (!snap.isPlaying) {
+        if (
+          podcastProgressSaveRef.current.episodeId === epId &&
+          Math.abs(snap.currentTime - podcastProgressSaveRef.current.lastPosSec) >= 2
+        ) {
+          podcastProgressSaveRef.current = { episodeId: epId, lastSavedAtMs: nowMs, lastPosSec: snap.currentTime };
+          void api.savePodcastProgress(epId, snap.currentTime).catch(() => {});
+        }
+        return;
+      }
+      if (
+        podcastProgressSaveRef.current.episodeId !== epId ||
+        (nowMs - podcastProgressSaveRef.current.lastSavedAtMs >= 5000 &&
+          Math.abs(snap.currentTime - podcastProgressSaveRef.current.lastPosSec) >= 2)
+      ) {
+        podcastProgressSaveRef.current = { episodeId: epId, lastSavedAtMs: nowMs, lastPosSec: snap.currentTime };
+        void api.savePodcastProgress(epId, snap.currentTime).catch(() => {});
+      }
+      return;
+    }
+
+    const dur = snap.duration > 0 ? snap.duration : currentTrack.durationSec || 0;
+    const meta = {
+      title: currentTrack.title,
+      artist: currentTrack.artist,
+      album: currentTrack.album,
+      genre: currentTrack.genre,
+      durationSec: dur,
+      artworkUrl: currentTrack.artworkUrl,
+      externalId: currentTrack.externalId,
+    };
+
+    if (!snap.isPlaying) {
+      if (playedTrackerRef.current.trackId === currentTrack.id) {
+        playedTrackerRef.current.lastTickPosSec = snap.currentTime;
+      }
+      const pausedFlush = sessionTrackerRef.current.onPause(currentTrack.id, snap.currentTime);
+      if (pausedFlush) {
+        dispatchListeningFlush(pausedFlush, false);
+      }
+      return;
+    }
+
     if (playedTrackerRef.current.trackId !== currentTrack.id) {
+      const prevFlush = sessionTrackerRef.current.flush('switch');
+      if (prevFlush) dispatchListeningFlush(prevFlush, false);
+
       playedTrackerRef.current = {
         trackId: currentTrack.id,
         recorded: false,
-        startedAtSec: snap.currentTime,
+        completedRecorded: false,
+        eventId: null,
+        accumulatedSec: 0,
+        lastTickPosSec: snap.currentTime,
       };
+      sessionTrackerRef.current.beginTrack(currentTrack.id, dur, snap.currentTime, Date.now(), meta);
       return;
     }
-    const elapsed = Math.abs(snap.currentTime - playedTrackerRef.current.startedAtSec);
-    if (!playedTrackerRef.current.recorded && elapsed >= 4) {
-      playedTrackerRef.current.recorded = true;
-      void api
-        .recordHistoryEvent(
-          currentTrack.id,
-          Math.max(4, Math.round(snap.currentTime)),
-          false,
-          {
+
+    const prevPos = playedTrackerRef.current.lastTickPosSec;
+    playedTrackerRef.current.lastTickPosSec = snap.currentTime;
+    if (prevPos !== null) {
+      const delta = snap.currentTime - prevPos;
+      if (delta > 0 && delta <= 2.6) {
+        playedTrackerRef.current.accumulatedSec += delta;
+      }
+    }
+
+    const trackerFlush = sessionTrackerRef.current.tick(
+      currentTrack.id,
+      snap.currentTime,
+      dur,
+      snap.isPlaying,
+      Date.now(),
+      meta
+    );
+    if (trackerFlush) {
+      if (trackerFlush.isNewRecord) {
+        playedTrackerRef.current.recorded = true;
+        void api
+          .dispatchScrobble({
+            action: 'scrobble',
             title: currentTrack.title,
             artist: currentTrack.artist,
             album: currentTrack.album,
-            durationSec: currentTrack.durationSec,
-            artworkUrl: currentTrack.artworkUrl,
-            externalId: currentTrack.externalId,
-          }
-        )
-        .then((res) => {
-          setStats(res.stats);
-          setTracks(res.tracks);
-        })
-        .catch(() => {});
-      void api
-        .dispatchScrobble({
-          action: 'scrobble',
-          title: currentTrack.title,
-          artist: currentTrack.artist,
-          album: currentTrack.album,
-          durationSec: currentTrack.durationSec,
-        })
-        .catch(() => {});
+            durationSec: dur,
+          })
+          .catch(() => {});
+      }
+      if (trackerFlush.completed) {
+        playedTrackerRef.current.completedRecorded = true;
+      }
+      dispatchListeningFlush(trackerFlush, trackerFlush.completed);
     }
-  }, [currentTrack, snap.isPlaying, snap.currentTime]);
+  }, [currentTrack, snap.isPlaying, snap.currentTime, snap.duration, dispatchListeningFlush]);
 
   const persistPlayback = useCallback(
     (
@@ -735,6 +1246,97 @@ export default function App() {
     return () => clearInterval(timer);
   }, [snap.isPlaying, currentTrackId, persistPlayback]);
 
+  /**
+   * Single authoritative resolution chain for online recordings. Tries the
+   * prepared (prefetched) source, then progressively different provider
+   * strategies, and finally the verified same-recording YouTube embed. It never
+   * swaps the recording identity and never advances the queue.
+   */
+  const resolveOnlineStreamFor = useCallback(
+    async (
+      target: Track,
+      opts: { reqSeq: number; reason: PlaybackTransitionReason; allowCached: boolean; bitrate?: StreamBitrateOption }
+    ): Promise<Track | null> => {
+      const chosenBitrate = opts.bitrate ?? settings.streamBitrateKbps ?? 320;
+      const cached = opts.allowCached ? preloadedStreamMapRef.current.get(target.id) : undefined;
+      if (
+        cached &&
+        cached.bitrate === chosenBitrate &&
+        Date.now() - cached.resolvedAtMs < PRELOAD_TTL_MS
+      ) {
+        return {
+          ...target,
+          streamUrl: cached.streamUrl,
+          externalId: cached.matchedVideoId || target.externalId,
+          backupVideoIds: cached.backupVideoIds,
+          format: cached.format || target.format,
+        };
+      }
+
+      const recoveryAttempt =
+        streamRecoveryRef.current.trackId === target.id ? streamRecoveryRef.current.attempts : 0;
+      const tiers: Array<{ bypassCache?: boolean; skipSaavn?: boolean; skipYouTube?: boolean }> = [
+        {
+          bypassCache: opts.reason === 'stream-refresh',
+          skipSaavn: recoveryAttempt === 1,
+          skipYouTube: recoveryAttempt === 2,
+        },
+        { bypassCache: true, skipSaavn: true },
+        { bypassCache: true, skipYouTube: true },
+      ];
+
+      for (const tier of tiers) {
+        try {
+          const resolved = await api.resolveOnlineStream({
+            provider: (target.providerId as OnlineTrackItem['provider']) || 'spotdl',
+            title: target.title,
+            artist: target.artist,
+            durationSec: target.durationSec || undefined,
+            videoId: target.externalId,
+            encryptedMediaUrl: target.encryptedMediaUrl,
+            bitrate: chosenBitrate,
+            ...tier,
+          });
+          if (playRequestSeqRef.current !== opts.reqSeq) return null;
+          if (!resolved.streamUrl) continue;
+          const playable: Track = {
+            ...target,
+            streamUrl: resolved.streamUrl,
+            externalId: resolved.matchedVideoId || target.externalId,
+            backupVideoIds: resolved.backupVideoIds,
+            format: resolved.qualityLabel || target.format,
+          };
+          if (preloadedStreamMapRef.current.size >= PRELOAD_CACHE_LIMIT) {
+            const oldestKey = preloadedStreamMapRef.current.keys().next().value;
+            if (oldestKey) preloadedStreamMapRef.current.delete(oldestKey);
+          }
+          preloadedStreamMapRef.current.set(target.id, {
+            streamUrl: resolved.streamUrl,
+            matchedVideoId: playable.externalId,
+            backupVideoIds: playable.backupVideoIds,
+            format: playable.format,
+            bitrate: chosenBitrate,
+            resolvedAtMs: Date.now(),
+          });
+          return playable;
+        } catch {
+          if (playRequestSeqRef.current !== opts.reqSeq) return null;
+        }
+      }
+
+      // Final tier: the verified embedded player for the exact same recording.
+      if (target.externalId && /^[a-zA-Z0-9_-]{6,20}$/.test(target.externalId)) {
+        return {
+          ...target,
+          streamUrl: `yt-embed://${target.externalId}`,
+          format: 'YouTube Audio',
+        };
+      }
+      return null;
+    },
+    [settings.streamBitrateKbps]
+  );
+
   const playTrackById = useCallback(
     async (
       trackId: string,
@@ -756,17 +1358,22 @@ export default function App() {
           setAutoRadioReason(null);
         }
       } else if (nextQueue && nextQueue.length > 1) {
-        playbackOriginRef.current = activePage === 'playlists' ? 'playlist' : activePage === 'albums' ? 'album' : 'standalone';
+        playbackOriginRef.current = activePage === 'playlists' ? 'playlist' : 'standalone';
         setAutoRadioReason(null);
       } else if (reason === 'select-new') {
         playbackOriginRef.current = 'standalone';
         setAutoRadioReason(null);
       }
 
-      // Immediately halt outgoing playback when user explicitly picks a new track
-      if (reason === 'select-new' && trackId !== currentTrackId) {
-        audioEngine.prepareManualTrackSwitch(target);
+      if (reason === 'select-new') {
+        streamRecoveryRef.current = { trackId, attempts: 0 };
+        if (trackId !== currentTrackId) {
+          const skipFlush = sessionTrackerRef.current.flush('skip');
+          if (skipFlush) dispatchListeningFlush(skipFlush, false);
+          audioEngine.prepareManualTrackSwitch(target);
+        }
       }
+      setActivePodcastTrack(null);
 
       // Consume manual Play Next entry if this track was explicitly queued next
       manualNextIdsRef.current = manualNextIdsRef.current.filter((id) => id !== trackId);
@@ -800,7 +1407,14 @@ export default function App() {
       }
 
       setCurrentTrackId(trackId);
-      playedTrackerRef.current = { trackId, recorded: false, startedAtSec: startSec };
+      playedTrackerRef.current = {
+        trackId,
+        recorded: false,
+        completedRecorded: false,
+        eventId: null,
+        accumulatedSec: 0,
+        lastTickPosSec: startSec,
+      };
       persistPlayback({
         currentTrackId: trackId,
         queueIds: updatedQueue,
@@ -810,38 +1424,26 @@ export default function App() {
         shufflePlayedIds: nextBag.playedIds,
       });
 
-      if (target.sourceType === 'online' && !target.streamUrl) {
+      if (target.sourceType === 'online' && (!target.streamUrl || reason === 'stream-refresh')) {
+        if (reason === 'stream-refresh') {
+          preloadedStreamMapRef.current.delete(target.id);
+        }
         setActiveOnlineTrack(target);
-        try {
-          const chosenBitrate = settings.streamBitrateKbps ?? 320;
-          const resolved = await api.resolveOnlineStream({
-            provider: 'spotdl',
-            title: target.title,
-            artist: target.artist,
-            durationSec: target.durationSec || undefined,
-            videoId: target.externalId,
-            bitrate: chosenBitrate,
-          });
-          if (playRequestSeqRef.current !== reqSeq) return;
-          const playable: Track = {
-            ...target,
-            streamUrl: resolved.streamUrl,
-            externalId: resolved.matchedVideoId || target.externalId,
-            backupVideoIds: resolved.backupVideoIds,
-            format: resolved.qualityLabel || target.format,
-          };
-          setActiveOnlineTrack(playable);
-          await audioEngine.loadTrack(playable, true, startSec, reason);
-        } catch (err) {
-          if (playRequestSeqRef.current !== reqSeq) return;
-          const msg =
-            err instanceof Error
-              ? err.message
-              : `Unable to play "${target.title}" right now.`;
-          audioEngine.reportError(msg);
-          showToast(msg);
+        const playable = await resolveOnlineStreamFor(target, {
+          reqSeq,
+          reason,
+          allowCached: reason !== 'stream-refresh',
+        });
+        if (!playable || playRequestSeqRef.current !== reqSeq) {
+          if (playRequestSeqRef.current === reqSeq) {
+            audioEngine.reportError(
+              'This recording is temporarily unavailable. It stays in your queue — press Retry to try again.'
+            );
+          }
           return;
         }
+        setActiveOnlineTrack(playable);
+        await audioEngine.loadTrack(playable, true, startSec, reason);
       } else {
         setActiveOnlineTrack(null);
         await audioEngine.loadTrack(target, true, startSec, reason);
@@ -867,7 +1469,7 @@ export default function App() {
       buildSmartShuffleOpts,
       settings.shuffleMode,
       persistPlayback,
-      settings.streamBitrateKbps,
+      resolveOnlineStreamFor,
       showToast,
     ]
   );
@@ -899,9 +1501,9 @@ export default function App() {
         year: null,
         durationSec: item.durationSec,
         filePath: item.id,
-        format: `${bitrateOverride ?? settings.streamBitrateKbps ?? 320} kbps`,
-        sampleRate: 44100,
-        bitrate: (bitrateOverride ?? settings.streamBitrateKbps ?? 320) === 246 ? 246000 : 320000,
+        format: item.qualityLabel || 'Stream',
+        sampleRate: 0,
+        bitrate: 0,
         fileSize: 0,
         artworkUrl: item.artworkUrl,
         accentColor: settings.accentColor,
@@ -914,107 +1516,137 @@ export default function App() {
         lyricsOffsetMs: 0,
         sourceType: 'online',
         missing: false,
+        providerId: item.provider,
         externalId: item.videoId,
+        encryptedMediaUrl: item.encryptedMediaUrl,
         isrc: item.isrc,
       };
 
       if (reason === 'select-new') {
+        const skipFlush = sessionTrackerRef.current.flush('skip');
+        if (skipFlush) dispatchListeningFlush(skipFlush, false);
+        streamRecoveryRef.current = { trackId: pendingTrack.id, attempts: 0 };
         audioEngine.prepareManualTrackSwitch(pendingTrack);
+        setActivePodcastTrack(null);
         setActiveOnlineTrack(pendingTrack);
         setCurrentTrackId(pendingTrack.id);
       }
 
-      try {
-        const chosenBitrate = bitrateOverride ?? settings.streamBitrateKbps ?? 320;
-        const resolved = await api.resolveOnlineStream({
-          provider: item.provider,
-          title: item.title,
-          artist: item.artist,
-          durationSec: item.durationSec || undefined,
-          videoId: item.videoId,
-          encryptedMediaUrl: item.encryptedMediaUrl,
-          bitrate: chosenBitrate,
-        });
-        if (playRequestSeqRef.current !== reqSeq) return;
-        const bitrateBps = chosenBitrate === 246 ? 246000 : 320000;
-        const onlineTrack: Track = {
-          ...pendingTrack,
-          format: resolved.qualityLabel || `${chosenBitrate} kbps`,
-          bitrate: bitrateBps,
-          streamUrl: resolved.streamUrl,
-          externalId: resolved.matchedVideoId || item.videoId,
-          backupVideoIds: resolved.backupVideoIds,
-        };
-        if (!sessionRecentIdsRef.current.includes(onlineTrack.id)) {
-          sessionRecentIdsRef.current = [...sessionRecentIdsRef.current.slice(-24), onlineTrack.id];
+      const playable = await resolveOnlineStreamFor(pendingTrack, {
+        reqSeq,
+        reason,
+        allowCached: reason !== 'stream-refresh',
+        bitrate: bitrateOverride,
+      });
+      if (!playable) {
+        if (playRequestSeqRef.current === reqSeq) {
+          audioEngine.reportError(
+            'This recording is temporarily unavailable. It stays in your queue — press Retry to try again.'
+          );
         }
-        setActiveOnlineTrack(onlineTrack);
-        setCurrentTrackId(onlineTrack.id);
-        playedTrackerRef.current = { trackId: onlineTrack.id, recorded: false, startedAtSec: startSec };
-        await audioEngine.loadTrack(onlineTrack, true, startSec, reason);
-        if (reason === 'select-new' && origin !== 'radio') {
-          showToast(`Now playing "${item.title}"`);
-        }
+        return;
+      }
+      const onlineTrack: Track = {
+        ...playable,
+        bitrate: parseMeasuredBitrateBps(playable.format),
+      };
+      if (!sessionRecentIdsRef.current.includes(onlineTrack.id)) {
+        sessionRecentIdsRef.current = [...sessionRecentIdsRef.current.slice(-24), onlineTrack.id];
+      }
+      setActiveOnlineTrack(onlineTrack);
+      setCurrentTrackId(onlineTrack.id);
+      playedTrackerRef.current = {
+        trackId: onlineTrack.id,
+        recorded: false,
+        completedRecorded: false,
+        eventId: null,
+        accumulatedSec: 0,
+        lastTickPosSec: startSec,
+      };
+      await audioEngine.loadTrack(onlineTrack, true, startSec, reason);
+      if (reason === 'select-new' && origin !== 'radio') {
+        showToast(`Now playing "${item.title}"`);
+      }
 
-        // Persist online track in SQLite so closing & reopening restores the song cleanly
-        void api
-          .upsertOnlineTrack({
-            id: onlineTrack.id,
-            title: onlineTrack.title,
-            artist: onlineTrack.artist,
-            album: onlineTrack.album,
-            durationSec: onlineTrack.durationSec,
-            artworkUrl: onlineTrack.artworkUrl,
-            externalId: onlineTrack.externalId,
-            providerId: item.provider,
-          })
-          .then((persisted) => {
-            setTracks((prev) => {
-              const exists = prev.some((t) => t.id === persisted.track.id);
-              return exists
-                ? prev.map((t) => (t.id === persisted.track.id ? persisted.track : t))
-                : [persisted.track, ...prev];
-            });
-            persistPlayback({ currentTrackId: persisted.track.id, positionSec: 0 });
-          })
-          .catch(() => {});
+      // Persist online track in SQLite so closing & reopening restores the song cleanly
+      void api
+        .upsertOnlineTrack({
+          id: onlineTrack.id,
+          title: onlineTrack.title,
+          artist: onlineTrack.artist,
+          album: onlineTrack.album,
+          durationSec: onlineTrack.durationSec,
+          artworkUrl: onlineTrack.artworkUrl,
+          externalId: onlineTrack.externalId,
+          providerId: item.provider,
+        })
+        .then((persisted) => {
+          setTracks((prev) => {
+            const exists = prev.some((t) => t.id === persisted.track.id);
+            return exists
+              ? prev.map((t) => (t.id === persisted.track.id ? { ...persisted.track, liked: t.liked } : t))
+              : [persisted.track, ...prev];
+          });
+          persistPlayback({ currentTrackId: persisted.track.id, positionSec: 0 });
+        })
+        .catch(() => {});
+    },
+    [activePage, settings.accentColor, resolveOnlineStreamFor, showToast]
+  );
 
-        // Automatically fetch synced lyrics in background for online tracks
-        if (settings.onlineProvidersEnabled) {
-          void api
-            .fetchOnlineLyrics({
-              title: onlineTrack.title,
-              artist: onlineTrack.artist,
-              album: onlineTrack.album,
-              durationSec: onlineTrack.durationSec,
-              videoId: onlineTrack.externalId,
-            })
-            .then((lrc) => {
-              setActiveOnlineTrack((prev) =>
-                prev && prev.id === onlineTrack.id
-                  ? { ...prev, lyricsRaw: lrc.lyricsRaw, lyricsProvider: 'Synced' }
-                  : prev
-              );
-              void api
-                .updateTrack(onlineTrack.id, {
-                  lyricsRaw: lrc.lyricsRaw,
-                  lyricsProvider: 'Synced',
-                })
-                .catch(() => {});
-            })
-            .catch(() => {});
-        }
-      } catch (err) {
-        if (playRequestSeqRef.current !== reqSeq) return;
-        const msg =
-          err instanceof Error
-            ? err.message
-            : `Unable to play "${item.title}" right now.`;
-        audioEngine.reportError(msg);
-        showToast(msg);
+  const handlePlayPodcastEpisode = useCallback(
+    async (episode: PodcastEpisode, opts?: { restartFromZero?: boolean }) => {
+      const skipFlush = sessionTrackerRef.current.flush('skip');
+      if (skipFlush) dispatchListeningFlush(skipFlush, false);
+
+      const startSec =
+        opts?.restartFromZero || episode.completed || episode.resumePosSec <= 8 ? 0 : episode.resumePosSec;
+
+      const podTrack: Track = {
+        id: episode.id,
+        title: episode.title,
+        artist: episode.showAuthor || episode.showTitle || 'Podcast',
+        album: episode.showTitle || 'Podcast Episode',
+        genre: 'Podcast',
+        year: null,
+        durationSec: episode.durationSec,
+        filePath: episode.localFilePath || episode.audioUrl,
+        format: episode.downloaded ? 'Offline Episode' : 'Podcast Stream',
+        sampleRate: 44100,
+        bitrate: 0,
+        fileSize: episode.fileSizeBytes,
+        artworkUrl: episode.artworkUrl || episode.showArtworkUrl || '',
+        accentColor: effectiveAccent,
+        liked: false,
+        playCount: 0,
+        addedAt: episode.publishedAt,
+        lastPlayedAt: new Date().toISOString(),
+        lyricsRaw: '',
+        lyricsProvider: '',
+        lyricsOffsetMs: 0,
+        sourceType: episode.downloaded ? 'local' : 'online',
+        missing: false,
+        streamUrl: episode.localAudioUrl,
+        isPodcast: true,
+        podcastShowId: episode.showId,
+        podcastEpisodeId: episode.id,
+      };
+
+      audioEngine.prepareManualTrackSwitch(podTrack);
+      setActiveOnlineTrack(null);
+      setActivePodcastTrack(podTrack);
+      setCurrentTrackId(podTrack.id);
+      podcastProgressSaveRef.current = {
+        episodeId: episode.id,
+        lastSavedAtMs: Date.now(),
+        lastPosSec: startSec,
+      };
+      await audioEngine.loadTrack(podTrack, true, startSec, 'select-new');
+      if (startSec > 8) {
+        showToast(`Resumed "${episode.title}" at ${Math.floor(startSec / 60)}:${String(Math.floor(startSec % 60)).padStart(2, '0')}`);
       }
     },
-    [activePage, settings.accentColor, settings.streamBitrateKbps, settings.onlineProvidersEnabled, showToast]
+    [effectiveAccent, dispatchListeningFlush, showToast]
   );
 
   const handleEnqueueDownload = useCallback(
@@ -1025,6 +1657,7 @@ export default function App() {
           artist: item.artist,
           album: item.album,
           artworkUrl: item.artworkUrl,
+          durationSec: item.durationSec,
           videoId: item.videoId,
           encryptedMediaUrl: item.encryptedMediaUrl,
           provider: item.provider,
@@ -1073,15 +1706,16 @@ export default function App() {
   const handleFetchOnlineLyrics = useCallback(
     async (
       track: Track,
-      forceRefresh = false
+      forceRefresh = false,
+      options?: { syncedOnly?: boolean }
     ): Promise<{
       ok: boolean;
+      synced?: boolean;
       message: string;
       attempts?: LyricsProviderAttempt[];
       candidates?: LyricsCandidateSummary[];
       attribution?: string;
     }> => {
-      const requestSeq = ++lyricsFetchSeqRef.current;
       try {
         const res = await api.fetchOnlineLyrics({
           title: track.title,
@@ -1091,6 +1725,7 @@ export default function App() {
           videoId: track.externalId,
           isrc: track.isrc,
           forceRefresh,
+          syncedOnly: Boolean(options?.syncedOnly),
         });
         const trimmedRaw = (res.lyricsRaw || '').trim();
         if (!trimmedRaw) {
@@ -1100,41 +1735,169 @@ export default function App() {
             attempts: res.attempts,
           };
         }
-        if (track.sourceType === 'local') {
-          const updated = await api.updateTrack(track.id, {
-            lyricsRaw: trimmedRaw,
-            lyricsProvider: res.provider || 'Synced',
-          });
-          setTracks((prev) => prev.map((t) => (t.id === track.id ? updated.track : t)));
-        } else if (requestSeq === lyricsFetchSeqRef.current) {
-          setActiveOnlineTrack((prev) =>
-            prev && prev.id === track.id
-              ? { ...prev, lyricsRaw: trimmedRaw, lyricsProvider: res.provider || 'Synced' }
-              : prev
-          );
+        const incomingSynced = res.timing ? res.timing !== 'plain' : res.synced !== false;
+        // Never downgrade an already-timed track to plain text during a refresh.
+        const existingRaw = (tracksByIdRef.current.get(track.id)?.lyricsRaw || track.lyricsRaw || '').trim();
+        const existingSynced = existingRaw
+          ? parseAnyLyricsToCanonical(existingRaw).timing !== 'plain'
+          : false;
+        if (!incomingSynced && existingSynced) {
+          return {
+            ok: true,
+            synced: true,
+            message: 'Kept the existing time-synced lyrics.',
+            attempts: res.attempts,
+          };
         }
+        if (tracksByIdRef.current.has(track.id) || track.sourceType === 'local') {
+          const updated = await api
+            .updateTrack(track.id, {
+              lyricsRaw: trimmedRaw,
+              lyricsProvider: res.provider || 'Synced',
+            })
+            .catch(() => null);
+          if (updated) {
+            setTracks((prev) => prev.map((t) => (t.id === track.id ? updated.track : t)));
+          }
+        }
+        // Guard by recording identity, not by a global request counter: a newer
+        // lookup for a different track must not discard valid lyrics for this one.
+        setActiveOnlineTrack((prev) =>
+          prev && prev.id === track.id
+            ? { ...prev, lyricsRaw: trimmedRaw, lyricsProvider: res.provider || 'Synced' }
+            : prev
+        );
         return {
           ok: true,
+          synced: incomingSynced,
           message: res.wordSynced
             ? `Loaded word-synced lyrics from ${res.provider}.`
-            : res.synced
+            : incomingSynced
               ? `Loaded synced lyrics from ${res.provider}.`
               : `Loaded plain lyrics from ${res.provider}.`,
           attempts: res.attempts,
           candidates: res.candidates,
           attribution: res.attribution,
         };
-      } catch {
+      } catch (err) {
         return {
           ok: false,
-          message: 'No synced lyrics found for this track.',
+          message: err instanceof Error ? err.message : 'No synced lyrics found for this track.',
         };
       }
     },
-    [settings.lyricsEnabledProviders]
+    []
   );
 
-  const triggerAutoRadioNext = useCallback(async () => {
+  // Automatic unified lyrics lookup for BOTH local and online tracks. This is an
+  // application-level lifecycle: it starts from the active recording, not from a
+  // mounted screen. Screen components only render the result.
+  //
+  // Plain-text lyrics are automatically upgraded to a timed version, and every
+  // lookup retries with backoff. Users never need to press "Fetch Lyrics" unless
+  // they explicitly want to force a fresh manual refresh.
+  const [lyricsAutoRetryNonce, setLyricsAutoRetryNonce] = useState(0);
+  const lyricsAutoRetryGuardRef = useRef(0);
+  useEffect(() => {
+    const bumpRetry = () => {
+      const now = Date.now();
+      // Coalesce bursts of online/visibility events into one retry cycle.
+      if (now - lyricsAutoRetryGuardRef.current < 15000) return;
+      lyricsAutoRetryGuardRef.current = now;
+      setLyricsAutoRetryNonce((n) => n + 1);
+    };
+    const onOnline = () => bumpRetry();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') bumpRetry();
+    };
+    window.addEventListener('online', onOnline);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!currentTrack || currentTrack.isPodcast) return;
+    const trackId = currentTrack.id;
+    const initialRaw = (currentTrack.lyricsRaw || '').trim();
+    if (initialRaw && parseAnyLyricsToCanonical(initialRaw).timing !== 'plain') return;
+
+    const delays = [150, 2500, 7000, 18000, 45000, 90000];
+    let attempt = 0;
+    let timer: number | null = null;
+    let cancelled = false;
+
+    const scheduleNext = () => {
+      if (cancelled || attempt >= delays.length) return;
+      timer = window.setTimeout(run, delays[attempt]);
+    };
+
+    const run = async () => {
+      if (cancelled) return;
+      const active = currentTrackRef.current;
+      if (!active || active.id !== trackId || active.isPodcast) return;
+      const live = tracksByIdRef.current.get(trackId) ?? active;
+      const liveRaw = (live.lyricsRaw || '').trim();
+      const liveTiming = liveRaw ? parseAnyLyricsToCanonical(liveRaw).timing : 'plain';
+      if (liveTiming !== 'plain') return; // Already time-synced; nothing to upgrade.
+      // Offline: the "online" listener re-arms this effect when connectivity returns.
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+
+      attempt += 1;
+      // With existing plain lyrics, demand a timed result so the UI upgrades instead
+      // of silently re-saving the same plain text.
+      const res = await handleFetchOnlineLyrics(live, false, { syncedOnly: liveRaw.length > 0 });
+      if (cancelled) return;
+      const after = currentTrackRef.current;
+      if (!after || after.id !== trackId) return;
+      const afterRaw = (tracksByIdRef.current.get(trackId)?.lyricsRaw || after.lyricsRaw || '').trim();
+      const afterSynced = afterRaw ? parseAnyLyricsToCanonical(afterRaw).timing !== 'plain' : false;
+      if (afterSynced || res.synced) return;
+      if (!res.ok && /online providers are disabled|privacy settings/i.test(res.message)) return;
+      scheduleNext();
+    };
+
+    scheduleNext();
+    return () => {
+      cancelled = true;
+      if (timer) window.clearTimeout(timer);
+    };
+  }, [currentTrack?.id, currentTrack?.isPodcast, lyricsAutoRetryNonce, handleFetchOnlineLyrics]);
+
+  // Downloads complete as brand-new local tracks that carry no lyrics. Pre-fetch
+  // and persist synced lyrics for freshly completed downloads so the very first
+  // local playback already has synced lyrics (not just after the online lookup).
+  const downloadLyricsBaselineRef = useRef<Set<string> | null>(null);
+  const prefetchedDownloadLyricsIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (loading) return;
+    const completed = downloads.filter((job) => job.status === 'completed' && Boolean(job.trackId));
+    if (downloadLyricsBaselineRef.current === null) {
+      // Ignore downloads that already existed when the app booted; the player's
+      // own auto-fetch covers those when they are actually opened.
+      downloadLyricsBaselineRef.current = new Set(completed.map((job) => job.id));
+      return;
+    }
+    for (const job of completed) {
+      if (downloadLyricsBaselineRef.current.has(job.id)) continue;
+      const trackId = job.trackId;
+      if (!trackId) continue;
+      if (prefetchedDownloadLyricsIdsRef.current.has(trackId)) {
+        downloadLyricsBaselineRef.current.add(job.id);
+        continue;
+      }
+      const track = tracksById.get(trackId);
+      if (!track) continue; // wait for the post-download track refresh
+      downloadLyricsBaselineRef.current.add(job.id);
+      prefetchedDownloadLyricsIdsRef.current.add(trackId);
+      if (track.isPodcast || (track.lyricsRaw || '').trim().length > 0) continue;
+      void handleFetchOnlineLyrics(track, false);
+    }
+  }, [loading, downloads, tracksById, handleFetchOnlineLyrics]);
+
+  const triggerAutoRadioNext = useCallback(async (transitionReason: PlaybackTransitionReason = 'auto-advance') => {
     if (!currentTrack || autoRadioLoadingRef.current) return;
     autoRadioLoadingRef.current = true;
     try {
@@ -1156,10 +1919,10 @@ export default function App() {
 
       if (res.source === 'local' && res.track) {
         showToast(`${label}: ${res.track.title}`);
-        await playTrackById(res.track.id, undefined, { origin: 'radio' });
+        await playTrackById(res.track.id, undefined, { reason: transitionReason, origin: 'radio' });
       } else if (res.source === 'online' && res.item) {
         showToast(`${label}: ${res.item.title}`);
-        await handlePlayOnlineItem(res.item, undefined, { origin: 'radio' });
+        await handlePlayOnlineItem(res.item, undefined, { reason: transitionReason, origin: 'radio' });
       } else {
         setAutoRadioReason(null);
       }
@@ -1171,7 +1934,8 @@ export default function App() {
   }, [currentTrack, showToast, playTrackById, handlePlayOnlineItem]);
 
   const handleNext = useCallback(
-    (manual = true) => {
+    (manual = true, autoReason?: PlaybackTransitionReason) => {
+      const transitionReason: PlaybackTransitionReason = manual ? 'select-new' : (autoReason || 'auto-advance');
       // Track early manual skips so Smart Shuffle adapts away from skipped tracks
       if (manual && currentTrackId && snap.currentTime > 1 && snap.currentTime < 22) {
         if (!skippedTrackIdsRef.current.includes(currentTrackId)) {
@@ -1180,6 +1944,7 @@ export default function App() {
       }
 
       if (repeatMode === 'one' && !manual && currentTrackId) {
+        audioEngine.resetAutoAdvanceForRepeatOne();
         audioEngine.seek(0);
         void audioEngine.play();
         return;
@@ -1188,7 +1953,7 @@ export default function App() {
       // Respect explicit manual Play Next items first (queue integrity)
       const nextManual = manualNextIdsRef.current.find((id) => queueIds.includes(id) && id !== currentTrackId);
       if (nextManual) {
-        void playTrackById(nextManual);
+        void playTrackById(nextManual, undefined, { reason: transitionReason });
         return;
       }
 
@@ -1211,7 +1976,7 @@ export default function App() {
           originContext: playbackOriginRef.current,
         })
       ) {
-        void triggerAutoRadioNext();
+        void triggerAutoRadioNext(transitionReason);
         return;
       }
 
@@ -1235,7 +2000,7 @@ export default function App() {
               originContext: playbackOriginRef.current,
             })
           ) {
-            void triggerAutoRadioNext();
+            void triggerAutoRadioNext(transitionReason);
           } else {
             audioEngine.pause();
           }
@@ -1248,7 +2013,7 @@ export default function App() {
             shuffleBagIds: draw.updatedBag.remainingIds,
             shufflePlayedIds: draw.updatedBag.playedIds,
           });
-          void playTrackById(draw.nextTrackId);
+          void playTrackById(draw.nextTrackId, undefined, { reason: transitionReason });
           return;
         }
       }
@@ -1266,11 +2031,11 @@ export default function App() {
             originContext: playbackOriginRef.current,
           })
         ) {
-          void triggerAutoRadioNext();
+          void triggerAutoRadioNext(transitionReason);
         }
         return;
       }
-      void playTrackById(nextId);
+      void playTrackById(nextId, undefined, { reason: transitionReason });
     },
     [
       queueIds,
@@ -1304,6 +2069,42 @@ export default function App() {
     trackId: null,
     attempts: 0,
   });
+  const automaticRetryRef = useRef<{ trackId: string | null; count: number }>({
+    trackId: null,
+    count: 0,
+  });
+
+  const handleRetryPlayback = useCallback(() => {
+    if (!currentTrack) return;
+    const preserveSec = Math.max(snap.currentTime || 0, currentTimeRef.current || 0);
+    audioEngine.clearError();
+    streamRecoveryRef.current = { trackId: currentTrack.id, attempts: 0 };
+    if (tracksById.has(currentTrack.id)) {
+      void playTrackById(currentTrack.id, undefined, {
+        reason: preserveSec > 0 ? 'retry' : 'restart',
+        resumeSec: preserveSec,
+      });
+    } else {
+      void handlePlayOnlineItem(
+        {
+          id: currentTrack.id,
+          provider: (currentTrack.providerId as OnlineTrackItem['provider']) || 'spotdl',
+          kind: 'song',
+          title: currentTrack.title,
+          artist: currentTrack.artist,
+          album: currentTrack.album,
+          durationSec: currentTrack.durationSec,
+          artworkUrl: currentTrack.artworkUrl,
+          videoId: currentTrack.externalId,
+          encryptedMediaUrl: currentTrack.encryptedMediaUrl,
+          isrc: currentTrack.isrc,
+          streamable: true,
+        },
+        undefined,
+        { reason: preserveSec > 0 ? 'retry' : 'restart', resumeSec: preserveSec }
+      );
+    }
+  }, [currentTrack, snap.currentTime, tracksById, playTrackById, handlePlayOnlineItem]);
 
   const handleTogglePlay = useCallback(() => {
     if (snap.isPlaying) {
@@ -1359,37 +2160,37 @@ export default function App() {
         tracksById.get(failedTrackId) ||
         null;
 
-      // Preserve exact playback position during seamless YouTube Audio deck failover
-      if (
-        track &&
-        track.sourceType === 'online' &&
-        track.externalId &&
-        /^[a-zA-Z0-9_-]{6,20}$/.test(track.externalId) &&
-        !track.streamUrl?.startsWith('yt-embed://')
-      ) {
-        streamRecoveryRef.current = { trackId: failedTrackId, attempts: attemptCount + 1 };
+      // Bounded same-track recovery preserving current queue item and last valid playback position
+      if (track && track.sourceType === 'online' && !track.missing && attemptCount < 3) {
+        const nextAttempt = attemptCount + 1;
+        streamRecoveryRef.current = { trackId: failedTrackId, attempts: nextAttempt };
+        preloadedStreamMapRef.current.delete(failedTrackId);
         audioEngine.clearError();
-        const ytFallbackTrack: Track = {
-          ...track,
-          streamUrl: `yt-embed://${track.externalId}`,
-          format: 'YouTube Audio',
-        };
-        setActiveOnlineTrack(ytFallbackTrack);
-        void audioEngine.loadTrack(ytFallbackTrack, true, resumeSec, 'stream-refresh');
-        return;
-      }
 
-      // Silently re-resolve once for online tracks while preserving playback position
-      if (track && track.sourceType === 'online' && attemptCount < 1) {
-        streamRecoveryRef.current = { trackId: failedTrackId, attempts: attemptCount + 1 };
-        audioEngine.clearError();
+        // Final recovery tier: embedded YouTube player ONLY when a verified same-recording videoId exists
+        if (
+          nextAttempt === 3 &&
+          track.externalId &&
+          /^[a-zA-Z0-9_-]{6,20}$/.test(track.externalId) &&
+          !track.streamUrl?.startsWith('yt-embed://')
+        ) {
+          const ytFallbackTrack: Track = {
+            ...track,
+            streamUrl: `yt-embed://${track.externalId}`,
+            format: 'YouTube Audio',
+          };
+          setActiveOnlineTrack(ytFallbackTrack);
+          void audioEngine.loadTrack(ytFallbackTrack, true, resumeSec, 'stream-refresh');
+          return;
+        }
+
         if (tracksById.has(failedTrackId)) {
           void playTrackById(failedTrackId, undefined, { reason: 'stream-refresh', resumeSec });
         } else {
           void handlePlayOnlineItem(
             {
               id: track.id,
-              provider: 'spotdl',
+              provider: (track.providerId as OnlineTrackItem['provider']) || 'spotdl',
               kind: 'song',
               title: track.title,
               artist: track.artist,
@@ -1397,6 +2198,8 @@ export default function App() {
               durationSec: track.durationSec,
               artworkUrl: track.artworkUrl,
               videoId: track.externalId,
+              encryptedMediaUrl: track.encryptedMediaUrl,
+              isrc: track.isrc,
               streamable: true,
             },
             undefined,
@@ -1406,13 +2209,61 @@ export default function App() {
         return;
       }
 
-      audioEngine.reportError(
-        'Unable to stream this track right now. Try retrying or skipping to the next track.'
-      );
-      if (!settings.dontSkipOnFailure && queueIds.length > 1) {
-        showToast('Stream unavailable — skipping to next track.');
-        setTimeout(() => handleNext(false), 1200);
+      // Hard policy: NEVER automatically skip/advance the queue on playback failure.
+      // Hold the selected track at its current queue position and keep recovering it.
+      if (track?.missing) {
+        audioEngine.reportError(
+          `Your local file "${track.filePath}" could not be found on disk. Rescan your library or restore the file.`
+        );
+        return;
       }
+      if (!track) {
+        audioEngine.reportError(
+          'This recording could not be resumed. It stays in your queue — press Retry to try again.'
+        );
+        return;
+      }
+
+      if (automaticRetryRef.current.trackId !== failedTrackId) {
+        automaticRetryRef.current = { trackId: failedTrackId, count: 0 };
+      }
+      const retryState = automaticRetryRef.current;
+      if (retryState.count < 3) {
+        retryState.count += 1;
+        showToast('Reconnecting to this recording…');
+        window.setTimeout(() => {
+          if (currentTrackRef.current?.id !== failedTrackId) return;
+          streamRecoveryRef.current = { trackId: failedTrackId, attempts: 0 };
+          audioEngine.clearError();
+          if (tracksByIdRef.current.has(failedTrackId)) {
+            void playTrackById(failedTrackId, undefined, { reason: 'stream-refresh', resumeSec });
+          } else {
+            void handlePlayOnlineItem(
+              {
+                id: track.id,
+                provider: (track.providerId as OnlineTrackItem['provider']) || 'spotdl',
+                kind: 'song',
+                title: track.title,
+                artist: track.artist,
+                album: track.album,
+                durationSec: track.durationSec,
+                artworkUrl: track.artworkUrl,
+                videoId: track.externalId,
+                encryptedMediaUrl: track.encryptedMediaUrl,
+                isrc: track.isrc,
+                streamable: true,
+              },
+              undefined,
+              { reason: 'stream-refresh', resumeSec }
+            );
+          }
+        }, 1800 * retryState.count);
+        return;
+      }
+
+      audioEngine.reportError(
+        'This recording is temporarily unavailable. It stays in your queue — press Retry to try again.'
+      );
     });
     return () => {
       audioEngine.onPlaybackError(null);
@@ -1422,46 +2273,119 @@ export default function App() {
     tracksById,
     playTrackById,
     handlePlayOnlineItem,
-    settings.dontSkipOnFailure,
-    queueIds.length,
-    handleNext,
     showToast,
   ]);
 
+  // A successfully playing deck clears the automatic-recovery counter.
   useEffect(() => {
-    audioEngine.onEnded(() => {
-      if (currentTrack && !playedTrackerRef.current.recorded) {
-        playedTrackerRef.current.recorded = true;
-        void api
-          .recordHistoryEvent(
-            currentTrack.id,
-            Math.max(4, Math.round(currentTrack.durationSec || snap.currentTime || 4)),
-            true,
-            {
+    if (snap.isPlaying) {
+      automaticRetryRef.current = { trackId: null, count: 0 };
+    }
+  }, [snap.isPlaying]);
+
+  useEffect(() => {
+    const markCurrentCompleted = () => {
+      if (!currentTrack) return;
+      if (currentTrack.isPodcast && currentTrack.podcastEpisodeId) {
+        void api.savePodcastProgress(currentTrack.podcastEpisodeId, 0, true).catch(() => {});
+        return;
+      }
+      const completeFlush = sessionTrackerRef.current.flush('complete');
+      if (completeFlush) {
+        playedTrackerRef.current.completedRecorded = true;
+        dispatchListeningFlush(completeFlush, true);
+      } else {
+        const tracker = playedTrackerRef.current;
+        const totalListened = Math.max(4, Math.round(tracker.accumulatedSec || currentTrack.durationSec || snap.currentTime || 4));
+        if (!tracker.recorded) {
+          tracker.recorded = true;
+          tracker.completedRecorded = true;
+          void api
+            .recordHistoryEvent(currentTrack.id, totalListened, true, {
               title: currentTrack.title,
               artist: currentTrack.artist,
               album: currentTrack.album,
+              genre: currentTrack.genre,
               durationSec: currentTrack.durationSec,
               artworkUrl: currentTrack.artworkUrl,
               externalId: currentTrack.externalId,
-            }
-          )
-          .then((res) => {
-            setStats(res.stats);
-            setTracks(res.tracks);
-          })
-          .catch(() => {});
+            }, {
+              status: 'completed',
+              sessionId: sessionTrackerRef.current.getActiveSessionId(),
+              expectedDurationSec: currentTrack.durationSec,
+            })
+            .then((res) => {
+              setStats(res.stats);
+              setTracks(res.tracks);
+            })
+            .catch(() => {});
+        } else if (!tracker.completedRecorded && tracker.eventId !== null) {
+          tracker.completedRecorded = true;
+          void api
+            .completeHistoryEvent(tracker.eventId, totalListened, true, 'completed')
+            .then((res) => setStats(res.stats))
+            .catch(() => {});
+        }
       }
-      handleNext(false);
+    };
+
+    audioEngine.onEnded(() => {
+      markCurrentCompleted();
+      if (!currentTrack?.isPodcast) {
+        handleNext(false, 'auto-advance');
+      }
     });
     audioEngine.onTransitionRequest(() => {
-      handleNext(false);
+      if (!currentTrack || currentTrack.isPodcast) return false;
+      const nextId = peekNextQueueTrackId({
+        queue: queueIds,
+        currentTrackId,
+        repeatMode,
+        shuffle,
+        shuffleRemainingIds: shuffleBag.remainingIds,
+      });
+      if (!nextId || (nextId === currentTrackId && repeatMode !== 'one')) return false;
+      const nextTrack = tracksById.get(nextId);
+      const cached = preloadedStreamMapRef.current.get(nextId);
+      const chosenBitrate = settings.streamBitrateKbps ?? 320;
+      const cacheFresh =
+        Boolean(cached) &&
+        cached!.bitrate === chosenBitrate &&
+        Date.now() - cached!.resolvedAtMs < PRELOAD_TTL_MS;
+      const prepared =
+        audioEngine.isTrackPreloaded(nextId) ||
+        Boolean(nextTrack && (nextTrack.sourceType === 'local' || nextTrack.streamUrl)) ||
+        cacheFresh;
+      // A crossfade may only start when the incoming recording can actually begin.
+      // Otherwise the current track finishes naturally and advances through 'ended'.
+      if (!prepared) return false;
+      markCurrentCompleted();
+      handleNext(false, 'crossfade');
+      return true;
+    });
+    audioEngine.onCrossfadeRevert((previousTrackId) => {
+      setCurrentTrackId(previousTrackId);
+      setActiveOnlineTrack((prev) =>
+        prev && prev.id !== previousTrackId ? (tracksById.get(previousTrackId) ?? prev) : prev
+      );
     });
     audioEngine.setMediaActionCallbacks({
       onNext: () => handleNext(true),
       onPrev: () => handlePrev(),
     });
-  }, [currentTrack, handleNext, handlePrev]);
+  }, [
+    currentTrack,
+    tracksById,
+    queueIds,
+    repeatMode,
+    shuffle,
+    shuffleBag,
+    settings.streamBitrateKbps,
+    handleNext,
+    handlePrev,
+    dispatchListeningFlush,
+    snap.currentTime,
+  ]);
 
   // Global keyboard shortcuts
   useEffect(() => {
@@ -1516,17 +2440,11 @@ export default function App() {
   }, [editingTrack, nowPlayingOpen, trayMenuOpen, snap.currentTime, handleNext, handlePrev, handleTogglePlay]);
 
   const handleToggleLike = async (track: Track) => {
-    if (track.sourceType === 'online') {
-      setActiveOnlineTrack((prev) => (prev && prev.id === track.id ? { ...prev, liked: !prev.liked } : prev));
-      return;
+    try {
+      await likeControllerRef.current!.toggle(track);
+    } catch {
+      showToast('Could not save your liked music. Your previous choice has been restored.');
     }
-    const res = await api.updateTrack(track.id, { liked: !track.liked });
-    setTracks((prev) => prev.map((t) => (t.id === track.id ? res.track : t)));
-    showToast(
-      res.track.liked
-        ? `Liked "${res.track.title}"`
-        : `Removed "${res.track.title}" from Liked Music`
-    );
   };
 
   const handleSaveMetadata = async (
@@ -1556,6 +2474,9 @@ export default function App() {
       else if (action.type === 'prev') handlePrev();
       else if (action.type === 'seek' && typeof action.timeSec === 'number') {
         audioEngine.seek(action.timeSec);
+      } else if (action.type === 'toggle-lock') {
+        const nextLocked = !Boolean(settingsControllerRef.current?.getSnapshot().floatingLyricsLocked);
+        void settingsControllerRef.current?.applyPatch({ floatingLyricsLocked: nextLocked });
       }
     });
   }, [handleTogglePlay, handleNext, handlePrev]);
@@ -1563,6 +2484,14 @@ export default function App() {
   const handleSaveSettings = async (patch: Partial<AppSettings>) => {
     if (typeof patch.floatingLyricsEnabled === 'boolean') {
       setFloatingLyricsOpen(patch.floatingLyricsEnabled);
+    }
+    if (patch.floatingLyricsDockSide === 'left' || patch.floatingLyricsDockSide === 'right') {
+      const bridge = (
+        window as unknown as {
+          styopifyDesktop?: { setFloatingLyricsDockSide?: (side: 'left' | 'right') => void };
+        }
+      ).styopifyDesktop;
+      bridge?.setFloatingLyricsDockSide?.(patch.floatingLyricsDockSide);
     }
     if (patch.audioConfig) {
       audioEngine.applyAudioConfig(patch.audioConfig);
@@ -1738,6 +2667,69 @@ export default function App() {
     void handleSaveSettings({ floatingLyricsEnabled: next });
   };
 
+  const handleCheckForUpdates = useCallback(async () => {
+    const bridge = (
+      window as unknown as {
+        styopifyDesktop?: { checkForUpdates?: () => Promise<AutoUpdateState | null> };
+      }
+    ).styopifyDesktop;
+    if (bridge?.checkForUpdates) {
+      const next = await bridge.checkForUpdates();
+      if (next) setUpdaterState(next);
+      return;
+    }
+    window.open('https://github.com/StylixXD/Styopify-Desktop/releases', '_blank', 'noreferrer');
+  }, []);
+
+  const handleDownloadUpdate = useCallback(async () => {
+    const bridge = (
+      window as unknown as {
+        styopifyDesktop?: { downloadUpdate?: () => Promise<AutoUpdateState | null> };
+      }
+    ).styopifyDesktop;
+    if (bridge?.downloadUpdate) {
+      const next = await bridge.downloadUpdate();
+      if (next) setUpdaterState(next);
+    }
+  }, []);
+
+  const handleInstallUpdate = useCallback(async () => {
+    const bridge = (
+      window as unknown as {
+        styopifyDesktop?: { installUpdate?: () => Promise<{ ok: boolean; error?: string }> };
+      }
+    ).styopifyDesktop;
+    if (bridge?.installUpdate) {
+      const res = await bridge.installUpdate();
+      if (res && !res.ok && res.error) showToast(res.error);
+    }
+  }, []);
+
+  const handleOpenReleasesPage = useCallback(async (url?: string) => {
+    const bridge = (
+      window as unknown as {
+        styopifyDesktop?: { openReleasesPage?: (u?: string) => Promise<boolean> };
+      }
+    ).styopifyDesktop;
+    if (bridge?.openReleasesPage) {
+      await bridge.openReleasesPage(url);
+      return;
+    }
+    window.open(url || 'https://github.com/StylixXD/Styopify-Desktop/releases', '_blank', 'noreferrer');
+  }, []);
+
+  const handleDeferUpdate = useCallback(() => {
+    const ver = updaterState?.availableVersion;
+    if (ver) {
+      void handleSaveSettings({ deferredUpdateVersion: ver });
+    }
+  }, [updaterState?.availableVersion, handleSaveSettings]);
+
+  const showUpdateBanner = useMemo(
+    () => shouldShowUpdateNotification(updaterState, settings.deferredUpdateVersion),
+    [updaterState, settings.deferredUpdateVersion]
+  );
+
   const likedCount = useMemo(() => tracks.filter((t) => t.liked).length, [tracks]);
 
   if (loading) {
@@ -1754,7 +2746,7 @@ export default function App() {
   if (bootError) {
     return (
       <div className="h-screen w-screen flex items-center justify-center bg-[var(--styopify-bg)] text-[var(--styopify-text)] p-6">
-        <div className="styopify-card p-6 max-w-md space-y-3 text-center">
+        <div className="styopify-card-float p-6 max-w-md space-y-3 text-center">
           <h1 className="font-display text-lg font-bold">Backend Connection Error</h1>
           <p className="text-xs text-[var(--styopify-text-muted)]">{bootError}</p>
           <button
@@ -1776,6 +2768,7 @@ export default function App() {
 
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-[var(--styopify-bg)] text-[var(--styopify-text)]">
+      <a className="skip-link" href="#workspace-content">Skip to content</a>
       {/* Main Horizontal Workspace */}
       <div className="flex-1 flex min-h-0 overflow-hidden relative">
         <Sidebar
@@ -1794,22 +2787,133 @@ export default function App() {
         />
 
         <main
+          id="workspace-content"
+          tabIndex={-1}
           aria-label="Workspace Content"
-          className="flex-1 min-w-0 h-full overflow-y-auto px-6 lg:px-8 pt-6"
+          className="styopify-workspace flex-1 min-w-0 h-full overflow-y-auto px-5 lg:px-8 pt-7"
         >
+          {showUpdateBanner && updaterState && (
+            <div
+              role="region"
+              aria-label="Application Update Notification"
+              className="mb-4 px-4 py-3 styopify-card-float flex flex-wrap items-center justify-between gap-3 text-xs border"
+              style={{ borderColor: effectiveAccent }}
+            >
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="font-semibold text-[var(--styopify-text)]">
+                  {updaterState.phase === 'downloaded'
+                    ? `Styopify v${updaterState.availableVersion || ''} is ready to install`
+                    : updaterState.phase === 'downloading'
+                      ? `Downloading Styopify v${updaterState.availableVersion || ''} (${Math.round(updaterState.downloadProgress)}%)`
+                      : `Styopify v${updaterState.availableVersion || ''} is available`}
+                </div>
+                <div className="text-[11px] text-[var(--styopify-text-muted)] truncate">
+                  {updaterState.statusMessage}
+                </div>
+                {updaterState.phase === 'downloading' && (
+                  <div className="h-1.5 w-full max-w-xs rounded-full bg-white/10 overflow-hidden mt-1">
+                    <div
+                      className="h-full rounded-full transition-all duration-200"
+                      style={{
+                        width: `${Math.max(0, Math.min(100, updaterState.downloadProgress))}%`,
+                        backgroundColor: effectiveAccent,
+                      }}
+                    />
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {updaterState.releaseNotes && (
+                  <button
+                    type="button"
+                    onClick={() => setReleaseNotesModalOpen(true)}
+                    className="px-2.5 py-1.5 text-xs font-medium bg-[var(--styopify-surface-elevated)] border border-[var(--styopify-border)] hover:border-white/25 transition-colors"
+                    style={{ borderRadius: 'var(--styopify-radius-sm)' }}
+                  >
+                    View Changes
+                  </button>
+                )}
+                {updaterState.phase === 'available' && (
+                  <button
+                    type="button"
+                    onClick={() => void handleDownloadUpdate()}
+                    className="px-3 py-1.5 text-xs font-semibold transition-opacity hover:opacity-90"
+                    style={{
+                      borderRadius: 'var(--styopify-radius-sm)',
+                      backgroundColor: effectiveAccent,
+                      color: 'var(--styopify-accent-ink)',
+                    }}
+                  >
+                    Update Now
+                  </button>
+                )}
+                {updaterState.phase === 'manual-available' && (
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenReleasesPage(updaterState.releaseUrl)}
+                    className="px-3 py-1.5 text-xs font-semibold transition-opacity hover:opacity-90"
+                    style={{
+                      borderRadius: 'var(--styopify-radius-sm)',
+                      backgroundColor: effectiveAccent,
+                      color: 'var(--styopify-accent-ink)',
+                    }}
+                  >
+                    Open GitHub Releases
+                  </button>
+                )}
+                {updaterState.phase === 'downloaded' && (
+                  <button
+                    type="button"
+                    onClick={() => void handleInstallUpdate()}
+                    className="px-3 py-1.5 text-xs font-semibold transition-opacity hover:opacity-90"
+                    style={{
+                      borderRadius: 'var(--styopify-radius-sm)',
+                      backgroundColor: effectiveAccent,
+                      color: 'var(--styopify-accent-ink)',
+                    }}
+                  >
+                    Restart &amp; Install
+                  </button>
+                )}
+                {updaterState.phase !== 'downloading' && (
+                  <button
+                    type="button"
+                    onClick={handleDeferUpdate}
+                    className="px-2.5 py-1.5 text-xs text-[var(--styopify-text-muted)] hover:text-[var(--styopify-text)]"
+                  >
+                    Later
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
           {snap.error && (
             <div
               role="alert"
-              className="mb-4 px-4 py-3 styopify-card border-red-500/40 text-xs text-red-400 flex items-center justify-between gap-3"
+              className="mb-4 px-4 py-3 styopify-card-float border-amber-500/40 text-xs text-[var(--styopify-text)] flex items-center justify-between gap-3"
             >
-              <span>{snap.error}</span>
-              <button
-                type="button"
-                onClick={() => handleNext(true)}
-                className="px-2.5 py-1 text-xs font-medium bg-[var(--styopify-surface-elevated)] text-[var(--styopify-text)] rounded"
-              >
-                Skip to Next
-              </button>
+              <div className="min-w-0">
+                <p className="font-medium text-amber-200">{snap.error}</p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleRetryPlayback}
+                  className="px-3 py-1.5 text-xs font-semibold rounded text-black cursor-pointer"
+                  style={{ backgroundColor: effectiveAccent }}
+                >
+                  Retry
+                </button>
+                <button
+                  type="button"
+                  onClick={() => audioEngine.clearError()}
+                  className="px-2.5 py-1.5 text-xs text-[var(--styopify-text-muted)] hover:text-[var(--styopify-text)] cursor-pointer"
+                >
+                  Dismiss
+                </button>
+              </div>
             </div>
           )}
 
@@ -1833,6 +2937,7 @@ export default function App() {
                 }}
                 onPlayTrack={playTrackById}
                 onPlayOnlineItem={handlePlayOnlineItem}
+                onPlayPodcastEpisode={handlePlayPodcastEpisode}
                 onEnqueueDownload={handleEnqueueDownload}
                 onAddToQueue={(id) => {
                   const next = addToQueue(queueIds, id);
@@ -1843,6 +2948,24 @@ export default function App() {
                 onToggleLike={(t) => void handleToggleLike(t)}
                 onNavigate={handleNavigate}
                 onOpenNowPlaying={() => setNowPlayingOpen(true)}
+              />
+            )}
+
+            {activePage === 'podcasts' && (
+              <PodcastsPage
+                accentColor={effectiveAccent}
+                currentTrack={currentTrack}
+                isPlaying={snap.isPlaying}
+                playbackSpeed={settings.audioConfig.playbackSpeed || 1}
+                onChangePlaybackSpeed={(speed) => {
+                  audioEngine.setPlaybackRate(speed);
+                  void handleSaveSettings({
+                    audioConfig: { ...settings.audioConfig, playbackSpeed: speed },
+                  });
+                }}
+                onPlayPodcastEpisode={(episode) => void handlePlayPodcastEpisode(episode)}
+                onTogglePlay={handleTogglePlay}
+                onShowToast={showToast}
               />
             )}
 
@@ -1890,8 +3013,6 @@ export default function App() {
             )}
 
             {(activePage === 'songs' ||
-              activePage === 'albums' ||
-              activePage === 'artists' ||
               activePage === 'liked' ||
               activePage === 'folders') && (
               <LibraryPage
@@ -1899,6 +3020,7 @@ export default function App() {
                 tracks={tracks}
                 folders={folders}
                 currentTrackId={currentTrackId}
+                isPlaying={snap.isPlaying}
                 accentColor={effectiveAccent}
                 scanning={scanning}
                 scanMessage={scanMessage}
@@ -1993,7 +3115,14 @@ export default function App() {
                   translationLang={settings.lyricsTranslationLang || 'en'}
                   floatingLyricsOpen={floatingLyricsOpen}
                   onToggleFloatingLyrics={handleToggleFloatingLyrics}
-                  onSeek={(sec) => audioEngine.seek(sec)}
+                  onSeek={(sec) => {
+          audioEngine.seek(sec);
+          if (currentTrack?.isPodcast && currentTrack.podcastEpisodeId) {
+            void api.savePodcastProgress(currentTrack.podcastEpisodeId, sec).catch(() => {});
+          } else if (currentTrack) {
+            sessionTrackerRef.current.onSeek(currentTrack.id, sec);
+          }
+        }}
                   onUpdateTrackLyrics={async (trackId, lyricsRaw, provider, offsetMs) => {
                     if (currentTrack?.sourceType === 'online' && currentTrack.id === trackId) {
                       setActiveOnlineTrack((prev) =>
@@ -2056,6 +3185,7 @@ export default function App() {
             {activePage === 'history' && (
               <HistoryStatsPage
                 stats={stats}
+                playLog={playLog}
                 pauseHistoryRecording={settings.pauseHistoryRecording}
                 accentColor={effectiveAccent}
                 onTogglePauseHistory={(paused) => void handleSaveSettings({ pauseHistoryRecording: paused })}
@@ -2063,6 +3193,7 @@ export default function App() {
                   const res = await api.clearHistory();
                   setStats(res.stats);
                   setTracks(res.tracks);
+                  setPlayLog(null);
                   showToast('Local listening history cleared.');
                 }}
                 onPlayTrack={(id) => playTrackById(id)}
@@ -2101,6 +3232,7 @@ export default function App() {
                 streamBitrateKbps={settings.streamBitrateKbps ?? 320}
                 discordPresenceEnabled={settings.discordPresenceEnabled}
                 discordConfig={settings.discordConfig || DEFAULT_DISCORD_CONFIG}
+                discordCustomPresets={settings.discordCustomPresets || []}
                 currentTrack={currentTrack}
                 isPlaying={snap.isPlaying}
                 currentTime={snap.currentTime}
@@ -2115,6 +3247,9 @@ export default function App() {
                 }}
                 onUpdateDiscordConfig={async (discordConfig) => {
                   await handleSaveSettings({ discordConfig });
+                }}
+                onSaveDiscordCustomPresets={async (discordCustomPresets) => {
+                  await handleSaveSettings({ discordCustomPresets });
                 }}
                 onOpenPlaylists={() => handleNavigate('playlists')}
                 onOpenBackup={() => {
@@ -2145,6 +3280,12 @@ export default function App() {
                 currentTime={snap.currentTime}
                 duration={snap.duration}
                 platformInfo={platformInfo}
+                updaterState={updaterState}
+                onCheckForUpdates={handleCheckForUpdates}
+                onDownloadUpdate={handleDownloadUpdate}
+                onInstallUpdate={handleInstallUpdate}
+                onOpenReleasesPage={handleOpenReleasesPage}
+                onOpenReleaseNotes={() => setReleaseNotesModalOpen(true)}
                 accentColor={effectiveAccent}
                 onSaveSettings={handleSaveSettings}
                 onAfterRestore={() => hydrate(false)}
@@ -2186,6 +3327,7 @@ export default function App() {
       {/* Persistent Compact Bottom Playback Bar */}
       <PlayerBar
         track={currentTrack}
+        settings={settings}
         isPlaying={snap.isPlaying}
         currentTime={snap.currentTime}
         duration={snap.duration}
@@ -2195,6 +3337,7 @@ export default function App() {
         repeatMode={repeatMode}
         accentColor={effectiveAccent}
         showWaveform={settings.showWaveformInBar}
+        visualizerStyle={settings.visualizerStyle}
         performanceMode={settings.performanceMode}
         queueOpen={queueOpen}
         floatingLyricsOpen={floatingLyricsOpen}
@@ -2204,7 +3347,12 @@ export default function App() {
         onNext={() => handleNext(true)}
         onSeek={(sec) => {
           audioEngine.seek(sec);
-          persistPlayback({ positionSec: sec });
+          if (currentTrack?.isPodcast && currentTrack.podcastEpisodeId) {
+            void api.savePodcastProgress(currentTrack.podcastEpisodeId, sec).catch(() => {});
+          } else if (currentTrack) {
+            sessionTrackerRef.current.onSeek(currentTrack.id, sec);
+            persistPlayback({ positionSec: sec });
+          }
         }}
         onVolumeChange={(v) => {
           setVolume(v);
@@ -2246,7 +3394,14 @@ export default function App() {
         onTogglePlay={handleTogglePlay}
         onPrev={handlePrev}
         onNext={() => handleNext(true)}
-        onSeek={(sec) => audioEngine.seek(sec)}
+        onSeek={(sec) => {
+          audioEngine.seek(sec);
+          if (currentTrack?.isPodcast && currentTrack.podcastEpisodeId) {
+            void api.savePodcastProgress(currentTrack.podcastEpisodeId, sec).catch(() => {});
+          } else if (currentTrack) {
+            sessionTrackerRef.current.onSeek(currentTrack.id, sec);
+          }
+        }}
         onToggleShuffle={handleToggleShuffle}
         onCycleRepeat={handleCycleRepeat}
         onToggleLike={(t) => void handleToggleLike(t)}
@@ -2298,7 +3453,12 @@ export default function App() {
         onNext={() => handleNext(true)}
         onSeek={(sec) => {
           audioEngine.seek(sec);
-          persistPlayback({ positionSec: sec });
+          if (currentTrack?.isPodcast && currentTrack.podcastEpisodeId) {
+            void api.savePodcastProgress(currentTrack.podcastEpisodeId, sec).catch(() => {});
+          } else if (currentTrack) {
+            sessionTrackerRef.current.onSeek(currentTrack.id, sec);
+            persistPlayback({ positionSec: sec });
+          }
         }}
         onOpenApp={() => handleNavigate('lyrics')}
         onUpdatePrefs={(patch) => void handleSaveSettings(patch)}
@@ -2365,12 +3525,77 @@ export default function App() {
         onSave={handleSaveMetadata}
       />
 
+      {/* Release Notes Modal */}
+      {releaseNotesModalOpen && updaterState && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Release Notes"
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-black/75 p-4"
+        >
+          <div className="styopify-card-float w-full max-w-lg max-h-[80vh] flex flex-col overflow-hidden border border-white/15">
+            <div className="px-5 py-4 border-b border-[var(--styopify-border)] flex items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-sm font-bold text-[var(--styopify-text)]">
+                  Release Notes {updaterState.availableVersion ? `· v${updaterState.availableVersion}` : ''}
+                </h2>
+                <p className="text-[11px] text-[var(--styopify-text-muted)]">
+                  Published from GitHub Releases (StylixXD/Styopify-Desktop)
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReleaseNotesModalOpen(false)}
+                className="px-2.5 py-1 text-xs bg-[var(--styopify-surface-elevated)] border border-[var(--styopify-border)] rounded"
+              >
+                Close
+              </button>
+            </div>
+            <div className="p-5 overflow-y-auto text-xs text-[var(--styopify-text-muted)] whitespace-pre-wrap leading-relaxed">
+              {updaterState.releaseNotes || 'Release notes are not listed for this tag. Open GitHub Releases to inspect full details.'}
+            </div>
+            <div className="px-5 py-3 border-t border-[var(--styopify-border)] flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => void handleOpenReleasesPage(updaterState.releaseUrl)}
+                className="px-3 py-1.5 text-xs bg-[var(--styopify-surface-elevated)] border border-[var(--styopify-border)] rounded"
+              >
+                Open GitHub Releases
+              </button>
+              {updaterState.phase === 'available' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setReleaseNotesModalOpen(false);
+                    void handleDownloadUpdate();
+                  }}
+                  className="px-3 py-1.5 text-xs font-semibold rounded"
+                  style={{ backgroundColor: effectiveAccent, color: 'var(--styopify-accent-ink)' }}
+                >
+                  Update Now
+                </button>
+              )}
+              {updaterState.phase === 'downloaded' && (
+                <button
+                  type="button"
+                  onClick={() => void handleInstallUpdate()}
+                  className="px-3 py-1.5 text-xs font-semibold rounded"
+                  style={{ backgroundColor: effectiveAccent, color: 'var(--styopify-accent-ink)' }}
+                >
+                  Restart &amp; Install
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Subtle Toast Feedback */}
       {toast && (
         <div
           role="status"
           aria-live="polite"
-          className="fixed top-4 right-5 z-[65] styopify-card styopify-glass px-4 py-2.5 text-xs font-medium shadow-lg"
+          className="styopify-toast-enter fixed top-4 right-5 z-[65] styopify-card-float styopify-glass px-4 py-2.5 text-xs font-medium shadow-lg"
         >
           {toast}
         </div>

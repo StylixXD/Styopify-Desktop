@@ -72,7 +72,7 @@ function extractResponsiveItem(
 
   const metaParts = (col1Runs || [])
     .map((r) => String(r.text || '').trim())
-    .filter((t) => t && t !== '•' && t !== '·');
+    .filter((t) => t && !/^[,.\-•·&/+|]+$/.test(t));
 
   let durationSec = 0;
   for (const fc of fixedCols) {
@@ -126,7 +126,8 @@ function extractResponsiveItem(
     (p) =>
       !/^\d{1,2}:\d{2}(:\d{2})?$/.test(p) &&
       !['song', 'video', 'album', 'single', 'ep', 'artist', 'playlist'].includes(p.toLowerCase()) &&
-      !/views|plays|subscribers|monthly audience/i.test(p)
+      !/views|plays|subscribers|monthly audience/i.test(p) &&
+      !/^[,.\-•·&/+|]+$/.test(p)
   );
 
   const artist =

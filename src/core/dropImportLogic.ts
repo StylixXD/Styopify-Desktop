@@ -6,6 +6,10 @@ export const SUPPORTED_AUDIO_EXTENSIONS = [
   '.opus',
   '.m4a',
   '.aac',
+  '.webm',
+  '.aiff',
+  '.aif',
+  '.alac',
 ] as const;
 
 export function isSupportedAudioFilename(filename: string): boolean {

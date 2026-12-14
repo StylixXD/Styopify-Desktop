@@ -88,6 +88,8 @@ jobs:
             release/*.rpm
             release/*.AppImage
             release/*.tar.gz
+            release/latest-linux.yml
+            release/*.blockmap
           retention-days: 14
 
   build-windows:
@@ -118,6 +120,8 @@ jobs:
           path: |
             release/*-setup.exe
             release/*.zip
+            release/latest.yml
+            release/*.blockmap
           retention-days: 14
 
   publish:
@@ -158,10 +162,35 @@ jobs:
             | xargs -0 sha256sum > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Prepare dynamic release notes
+        run: |
+          node -e "
+            const fs = require('fs');
+            const rawTag = (process.env.GITHUB_REF_NAME || '').replace(/^v/i, '').trim();
+            const changelog = fs.existsSync('CHANGELOG.md') ? fs.readFileSync('CHANGELOG.md', 'utf8') : '';
+            const escaped = rawTag.replace(/[.*+?^\${}()|[\]\\]/g, '\\$&');
+            let body = '';
+            if (rawTag && changelog) {
+              const m = changelog.match(new RegExp('^##\\\\s+\\\\[?v?' + escaped + '\\\\]?.*$', 'm'));
+              if (m && m.index !== undefined) {
+                const rest = changelog.slice(m.index);
+                const next = rest.slice(m[0].length).search(/^##\\s+/m);
+                body = (next < 0 ? rest : rest.slice(0, m[0].length + next)).trim();
+              }
+            }
+            if (!body && rawTag && fs.existsSync('docs/release/RELEASE_NOTES_' + rawTag + '.md')) {
+              body = fs.readFileSync('docs/release/RELEASE_NOTES_' + rawTag + '.md', 'utf8');
+            }
+            if (!body) {
+              body = '# Styopify ' + (process.env.GITHUB_REF_NAME || 'Release') + '\\n\\nDesktop packages and auto-updater manifests built from source.';
+            }
+            fs.writeFileSync('release/RELEASE_NOTES.md', body + '\n', 'utf8');
+          "
+
       - name: Publish release
         uses: softprops/action-gh-release@v3
         with:
-          body_path: docs/release/RELEASE_NOTES_1.2.1.md
+          body_path: release/RELEASE_NOTES.md
           files: |
             release/*.deb
             release/*.rpm
@@ -169,6 +198,9 @@ jobs:
             release/*.tar.gz
             release/*-setup.exe
             release/*.zip
+            release/latest.yml
+            release/latest-linux.yml
+            release/*.blockmap
             release/SBOM.cdx.json
             release/SHA256SUMS.txt
           fail_on_unmatched_files: true

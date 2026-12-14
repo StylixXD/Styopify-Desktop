@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { romanizeLyricLine } from '../core/desktopParityLogic';
 import { FloatingLyricsHoverController } from '../core/floatingLyricsState';
-import { parseAnyLyricsToCanonical } from '../core/lyricsEngine';
+import { findActiveLyricState, parseAnyLyricsToCanonical } from '../core/lyricsEngine';
 import { clampPillPosition, computePillColors, dockPillToEdge } from '../core/pillLook';
 import type { AppSettings, Track } from '../core/types';
 import { TrackArtwork } from './TrackArtwork';
@@ -138,6 +138,8 @@ export function FloatingLyricsOverlay({
   const totalExpandedWidth = bubbleWidth + avatarSize + 18;
 
   const [state, setState] = useState(() => loadSavedBubbleState(totalExpandedWidth, dockSide));
+  const stateRef = useRef(state);
+  stateRef.current = state;
   const [collapsed, setCollapsed] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(false);
@@ -212,23 +214,13 @@ export function FloatingLyricsOverlay({
     if (firstTimed && firstTimed.timeSec !== null && tSec < Math.max(0, firstTimed.timeSec - 0.15)) {
       return { lineIndex: -1, wordIndex: -1, waitingIntro: true };
     }
-    let lineIndex = -1;
-    for (let i = 0; i < lines.length; i++) {
-      const lineTime = lines[i].timeSec;
-      if (lineTime !== null && lineTime <= tSec) lineIndex = i;
-      else if (lineTime !== null && lineTime > tSec) break;
-    }
-    if (lineIndex < 0) return { lineIndex: -1, wordIndex: -1, waitingIntro: false };
-    const line = lines[lineIndex];
-    let wordIndex = -1;
-    if (line.words && line.words.length > 0) {
-      for (let w = 0; w < line.words.length; w++) {
-        if (line.words[w].startSec <= tSec) wordIndex = w;
-        else break;
-      }
-    }
-    return { lineIndex, wordIndex, waitingIntro: false };
-  }, [canonical.lines, currentTime, track?.id, track?.lyricsOffsetMs]);
+    const found = findActiveLyricState(canonical, currentTime, track?.lyricsOffsetMs || 0);
+    return {
+      lineIndex: found.lineIndex,
+      wordIndex: found.activeWordIndex,
+      waitingIntro: false,
+    };
+  }, [canonical, currentTime, track?.id, track?.lyricsOffsetMs]);
 
   if (!open) return null;
   if (hideWhenPaused && !isPlaying && !collapsed) return null;
@@ -280,7 +272,9 @@ export function FloatingLyricsOverlay({
       [{ x: 0, y: 0, width: window.innerWidth, height: window.innerHeight }],
       16
     );
-    setState((prev) => ({ ...prev, x: clamped.x, y: clamped.y }));
+    const nextState = { ...stateRef.current, x: clamped.x, y: clamped.y };
+    stateRef.current = nextState;
+    setState(nextState);
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -289,18 +283,19 @@ export function FloatingLyricsOverlay({
     const boxW = boxRef.current?.offsetWidth || (collapsed ? avatarSize : totalExpandedWidth);
     const boxH = boxRef.current?.offsetHeight || (collapsed ? avatarSize : 112);
     if (dragStartRef.current.moved) {
-      setState((prev) => {
-        const docked = dockPillToEdge(
-          { x: prev.x, y: prev.y },
-          { width: boxW, height: boxH },
-          { x: 0, y: 0, width: window.innerWidth, height: window.innerHeight },
-          16
-        );
-        if (docked.dockSide !== prev.side) {
-          onUpdatePrefs({ floatingLyricsDockSide: docked.dockSide });
-        }
-        return { x: docked.x, y: docked.y, side: docked.dockSide };
-      });
+      const prev = stateRef.current;
+      const docked = dockPillToEdge(
+        { x: prev.x, y: prev.y },
+        { width: boxW, height: boxH },
+        { x: 0, y: 0, width: window.innerWidth, height: window.innerHeight },
+        16
+      );
+      const nextState = { x: docked.x, y: docked.y, side: docked.dockSide };
+      stateRef.current = nextState;
+      setState(nextState);
+      if (docked.dockSide !== prev.side) {
+        onUpdatePrefs({ floatingLyricsDockSide: docked.dockSide });
+      }
     }
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
@@ -430,8 +425,13 @@ export function FloatingLyricsOverlay({
             <path d="M0 1 C4 4, 9 7.5, 12 9 C9 10.5, 4 14, 0 17 Z" fill={pillColors.bubbleHex} />
           </svg>
 
-          {/* Lyric Body */}
-          <div dir={isRtl ? 'rtl' : 'ltr'} className="px-4 pt-3 pb-2.5 min-h-[62px] flex flex-col justify-center gap-0.5">
+          {/* Lyric Body — mirrors alignment cleanly with dock side unless RTL overrides */}
+          <div
+            dir={isRtl ? 'rtl' : 'ltr'}
+            className={`px-4 pt-3 pb-2.5 min-h-[62px] flex flex-col justify-center gap-0.5 ${
+              isRtl ? 'text-right' : avatarOnLeft ? 'text-left' : 'text-right'
+            }`}
+          >
             {!track ? (
               <p className="text-xs font-medium" style={{ color: pillColors.softInk }}>
                 Play any track to see floating lyrics.

@@ -13,6 +13,9 @@ import type {
   OnlineTrackItem,
   PlaybackPersistedState,
   Playlist,
+  PodcastEpisode,
+  PodcastSearchItem,
+  PodcastShow,
   RichPresenceState,
   ScrobbleQueueStats,
   SpotdlRuntimeStatus,
@@ -22,6 +25,8 @@ import type {
   YouTubeCookiesStatus,
 } from '../core/types';
 import type { SearchableSettingEntry } from '../core/settingsSearch';
+import type { PlayLogPayload } from '../core/statsEngine';
+import type { ListeningEventStatus } from '../core/listeningSessionTracker';
 
 export interface BootstrapPayload {
   tracks: Track[];
@@ -48,6 +53,7 @@ export interface BootstrapPayload {
     runtime: string;
     os: string;
     arch: string;
+    version?: string;
     sqliteEngine: string;
     audioEngine: string;
     dataDir: string;
@@ -99,6 +105,31 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   }
   throw lastErr instanceof Error ? lastErr : new Error('Network request failed');
 }
+
+type DiscoverFeedResult = {
+  offlineMode: boolean;
+  tab?: string;
+  sections: DiscoverSection[];
+  podcastContinue?: PodcastEpisode[];
+  podcastLatest?: PodcastEpisode[];
+  fetchedAt: string | null;
+  message?: string;
+  errors?: string[];
+};
+
+type BrowseCollectionResult = {
+  title: string;
+  subtitle: string;
+  artworkUrl: string;
+  items: OnlineTrackItem[];
+  error?: string;
+};
+
+const DISCOVER_CACHE_TTL_MS = 3 * 60 * 1000;
+const BROWSE_CACHE_TTL_MS = 5 * 60 * 1000;
+const discoverFeedCache = new Map<string, { fetchedAtMs: number; data: DiscoverFeedResult }>();
+const browseCollectionCache = new Map<string, { fetchedAtMs: number; data: BrowseCollectionResult }>();
+const browsePrefetchInFlight = new Map<string, Promise<BrowseCollectionResult | null>>();
 
 export const api = {
   bootstrap: () => requestJson<BootstrapPayload>('/api/bootstrap'),
@@ -207,6 +238,7 @@ export const api = {
     videoId?: string;
     isrc?: string;
     forceRefresh?: boolean;
+    syncedOnly?: boolean;
   }) =>
     requestJson<MultiLyricsResult>('/api/lyrics/fetch', {
       method: 'POST',
@@ -255,15 +287,32 @@ export const api = {
       onlineItems: OnlineTrackItem[];
     }>(`/api/search/moods/${encodeURIComponent(moodId)}`),
 
-  getDiscoverFeed: (tab: 'home' | 'explore' | 'charts' = 'home') =>
-    requestJson<{
-      offlineMode: boolean;
-      tab?: string;
-      sections: DiscoverSection[];
-      fetchedAt: string | null;
-      message?: string;
-      errors?: string[];
-    }>(`/api/discover/feed?tab=${encodeURIComponent(tab)}`),
+  getDiscoverFeed: async (
+    tab: 'home' | 'explore' | 'charts' = 'home',
+    signal?: AbortSignal,
+    forceRefresh = false
+  ): Promise<DiscoverFeedResult> => {
+    const cached = !forceRefresh ? discoverFeedCache.get(tab) : undefined;
+    if (cached && cached.data.sections.length > 0 && Date.now() - cached.fetchedAtMs < DISCOVER_CACHE_TTL_MS) {
+      return cached.data;
+    }
+    const fresh = await requestJson<DiscoverFeedResult>(
+      `/api/discover/feed?tab=${encodeURIComponent(tab)}${forceRefresh ? '&refresh=1' : ''}`,
+      { signal }
+    );
+    if (fresh.sections && fresh.sections.length > 0) {
+      discoverFeedCache.set(tab, { fetchedAtMs: Date.now(), data: fresh });
+    }
+    return fresh;
+  },
+
+  invalidateDiscoverFeedCache: (tab?: 'home' | 'explore' | 'charts') => {
+    if (tab) {
+      discoverFeedCache.delete(tab);
+    } else {
+      discoverFeedCache.clear();
+    }
+  },
 
   unifiedSearch: (q: string, save = false, showAlternates?: boolean) =>
     requestJson<{
@@ -285,12 +334,76 @@ export const api = {
   getSearchSuggestions: (q: string) =>
     requestJson<{ suggestions: string[] }>(`/api/providers/suggestions?q=${encodeURIComponent(q)}`),
 
-  browseCollection: (browseId: string) =>
-    requestJson<{ title: string; subtitle: string; artworkUrl: string; items: OnlineTrackItem[]; error?: string }>(
-      `/api/providers/ytmusic/browse/${encodeURIComponent(browseId)}`
-    ),
+  browseCollection: async (browseId: string, quick = false): Promise<BrowseCollectionResult> => {
+    const key = `${quick ? 'quick' : 'full'}:${browseId}`;
+    const cached = browseCollectionCache.get(key) || (!quick ? undefined : browseCollectionCache.get(`full:${browseId}`));
+    if (cached && Date.now() - cached.fetchedAtMs < BROWSE_CACHE_TTL_MS && !cached.data.error) {
+      return cached.data;
+    }
+    const qs = quick ? '?quick=1' : '';
+    const res = await requestJson<BrowseCollectionResult>(
+      `/api/providers/ytmusic/browse/${encodeURIComponent(browseId)}${qs}`
+    );
+    if (!res.error && res.items && res.items.length > 0) {
+      browseCollectionCache.set(key, { fetchedAtMs: Date.now(), data: res });
+    }
+    return res;
+  },
+
+  prefetchBrowseCollection: (browseId: string): Promise<BrowseCollectionResult | null> => {
+    if (!browseId) return Promise.resolve(null);
+    const existing = browseCollectionCache.get(`quick:${browseId}`) || browseCollectionCache.get(`full:${browseId}`);
+    if (existing && Date.now() - existing.fetchedAtMs < BROWSE_CACHE_TTL_MS) {
+      return Promise.resolve(existing.data);
+    }
+    const inflight = browsePrefetchInFlight.get(browseId);
+    if (inflight) return inflight;
+    const req = requestJson<BrowseCollectionResult>(
+      `/api/providers/ytmusic/browse/${encodeURIComponent(browseId)}?quick=1`
+    )
+      .then((res) => {
+        if (!res.error && res.items && res.items.length > 0) {
+          browseCollectionCache.set(`quick:${browseId}`, { fetchedAtMs: Date.now(), data: res });
+        }
+        return res;
+      })
+      .catch(() => null)
+      .finally(() => {
+        browsePrefetchInFlight.delete(browseId);
+      });
+    browsePrefetchInFlight.set(browseId, req);
+    return req;
+  },
 
   resolveOnlineStream: (payload: {
+    provider: OnlineTrackItem['provider'];
+    title?: string;
+    artist?: string;
+    durationSec?: number;
+    videoId?: string;
+    encryptedMediaUrl?: string;
+    bitrate?: StreamBitrateOption;
+    prefetch?: boolean;
+    bypassCache?: boolean;
+    skipYouTube?: boolean;
+    skipSaavn?: boolean;
+  }) =>
+    requestJson<{
+      ok: boolean;
+      playbackMode?: 'audio' | 'youtube-embed';
+      streamUrl: string;
+      qualityLabel: string;
+      matchedVideoId?: string;
+      backupVideoIds?: string[];
+      cached?: boolean;
+      stageTimingsMs?: Record<string, number>;
+    }>('/api/providers/resolve-stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  prefetchOnlineStream: (payload: {
     provider: OnlineTrackItem['provider'];
     title?: string;
     artist?: string;
@@ -301,15 +414,17 @@ export const api = {
   }) =>
     requestJson<{
       ok: boolean;
+      cached?: boolean;
+      streamUrl?: string;
       playbackMode?: 'audio' | 'youtube-embed';
-      streamUrl: string;
-      qualityLabel: string;
+      qualityLabel?: string;
       matchedVideoId?: string;
       backupVideoIds?: string[];
+      stageTimingsMs?: Record<string, number>;
     }>('/api/providers/resolve-stream', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      body: JSON.stringify({ ...payload, prefetch: true }),
     }),
 
   // Download Manager
@@ -361,6 +476,10 @@ export const api = {
     title: string;
     artist: string;
     album: string;
+    genre?: string;
+    year?: number | null;
+    sourceType?: 'local' | 'online';
+    providerId?: string;
     artworkUrl: string;
     durationSec: number;
     positionSec: number;
@@ -539,6 +658,8 @@ export const api = {
 
   getHistoryStats: () => requestJson<{ stats: ListeningStats }>('/api/history/stats'),
 
+  getStatsPlayLog: () => requestJson<{ playLog: PlayLogPayload }>('/api/stats/play-log'),
+
   recordHistoryEvent: (
     trackId: string,
     listenedSec: number,
@@ -547,19 +668,221 @@ export const api = {
       title?: string;
       artist?: string;
       album?: string;
+      genre?: string;
       durationSec?: number;
       artworkUrl?: string;
       externalId?: string;
+    },
+    extra?: {
+      status?: ListeningEventStatus;
+      sessionId?: string;
+      expectedDurationSec?: number;
+      estimated?: boolean;
     }
   ) =>
-    requestJson<{ recorded: boolean; stats: ListeningStats; tracks: Track[] }>('/api/history/event', {
+    requestJson<{ recorded: boolean; eventId?: number; stats: ListeningStats; tracks: Track[] }>('/api/history/event', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ trackId, listenedSec, completed, trackMeta }),
+      body: JSON.stringify({
+        trackId,
+        listenedSec,
+        completed,
+        trackMeta,
+        status: extra?.status,
+        sessionId: extra?.sessionId,
+        expectedDurationSec: extra?.expectedDurationSec,
+        estimated: extra?.estimated,
+      }),
     }),
+
+  completeHistoryEvent: (
+    eventId: number,
+    listenedSec: number,
+    completed = true,
+    status?: ListeningEventStatus
+  ) =>
+    requestJson<{ updated: boolean; stats: ListeningStats }>(`/api/history/event/${encodeURIComponent(String(eventId))}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ listenedSec, completed, status }),
+    }),
+
+  flushHistoryEventKeepalive: (payload: {
+    eventId?: number | null;
+    trackId: string;
+    listenedSec: number;
+    completed: boolean;
+    status: ListeningEventStatus;
+    sessionId: string;
+    expectedDurationSec: number;
+  }) => {
+    const token = getDesktopApiToken();
+    try {
+      void fetch('/api/history/flush', {
+        method: 'POST',
+        keepalive: true,
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { 'X-Styopify-Token': token } : {}),
+        },
+        body: JSON.stringify(payload),
+      }).catch(() => {});
+    } catch {
+      // Ignore keepalive unload errors
+    }
+  },
 
   clearHistory: () =>
     requestJson<{ cleared: boolean; stats: ListeningStats; tracks: Track[] }>('/api/history', { method: 'DELETE' }),
+
+  // Podcasts
+  getPodcastDiscover: (categoryId = '') =>
+    requestJson<{
+      categories: Array<{ id: string; label: string; query: string; genreId: number }>;
+      activeCategory: { id: string; label: string; query: string; genreId: number };
+      featured: PodcastShow[];
+      trending: PodcastShow[];
+      categoryShows: PodcastShow[];
+      following: PodcastShow[];
+      continueListening: Array<{ episode: PodcastEpisode; show: PodcastShow }>;
+    }>(`/api/podcasts/discover${categoryId ? `?category=${encodeURIComponent(categoryId)}` : ''}`),
+
+  searchPodcasts: (q: string) =>
+    requestJson<{ shows: PodcastShow[] }>(`/api/podcasts/search?q=${encodeURIComponent(q)}`),
+
+  addPodcastFeed: (feedUrl: string, subscribe = false, fallbackArtworkUrl = '') =>
+    requestJson<{ show: PodcastShow; episodes: PodcastEpisode[] }>('/api/podcasts/feed', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ feedUrl, subscribe, fallbackArtworkUrl }),
+    }),
+
+  getPodcastShow: (showId: string, feedUrl = '', refresh = false) =>
+    requestJson<{ show: PodcastShow; episodes: PodcastEpisode[] }>(
+      `/api/podcasts/shows/${encodeURIComponent(showId)}?feedUrl=${encodeURIComponent(feedUrl)}&refresh=${refresh ? '1' : '0'}`
+    ),
+
+  setPodcastSubscription: (showId: string, subscribed: boolean) =>
+    requestJson<{ showId: string; subscribed: boolean; following: PodcastShow[] }>(
+      `/api/podcasts/shows/${encodeURIComponent(showId)}/subscribe`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ subscribed }),
+      }
+    ),
+
+  getPodcastLibrary: () =>
+    requestJson<{
+      shows: PodcastShow[];
+      allCachedShows: PodcastShow[];
+      continueListening: PodcastEpisode[];
+      latestEpisodes: { episodes: PodcastEpisode[]; total: number; hasMore: boolean };
+      downloads: PodcastEpisode[];
+      categories: Array<{ id: string; label: string }>;
+    }>('/api/podcasts/library'),
+
+  discoverPodcasts: (q = '', genre = '') =>
+    requestJson<{
+      offlineMode: boolean;
+      results: PodcastSearchItem[];
+      categories: Array<{ id: string; label: string }>;
+      error?: string;
+    }>(`/api/podcasts/discover?q=${encodeURIComponent(q)}&genre=${encodeURIComponent(genre)}`),
+
+  subscribePodcastFeed: (payload: {
+    feedUrl: string;
+    follow?: boolean;
+    artworkFallback?: string;
+    titleFallback?: string;
+    authorFallback?: string;
+  }) =>
+    requestJson<{
+      show: PodcastShow | null;
+      episodes: PodcastEpisode[];
+      totalEpisodes: number;
+      hasMore: boolean;
+      newEpisodesCount?: number;
+      notModified?: boolean;
+      offlineMode?: boolean;
+    }>('/api/podcasts/subscribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  followPodcastShow: (showId: string, followed: boolean) =>
+    requestJson<{ show: PodcastShow; shows: PodcastShow[] }>(
+      `/api/podcasts/shows/${encodeURIComponent(showId)}/follow`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ followed }),
+      }
+    ),
+
+  refreshPodcastShow: (showId: string) =>
+    requestJson<{
+      show: PodcastShow | null;
+      episodes: PodcastEpisode[];
+      totalEpisodes: number;
+      hasMore: boolean;
+      newEpisodesCount?: number;
+      notModified?: boolean;
+    }>(`/api/podcasts/shows/${encodeURIComponent(showId)}/refresh`, { method: 'POST' }),
+
+  getPodcastShowDetail: (showId: string, limit = 40, offset = 0) =>
+    requestJson<{
+      show: PodcastShow | null;
+      episodes: PodcastEpisode[];
+      totalEpisodes: number;
+      hasMore: boolean;
+    }>(`/api/podcasts/shows/${encodeURIComponent(showId)}?limit=${limit}&offset=${offset}`),
+
+  getFollowedPodcastLatest: (limit = 40, offset = 0) =>
+    requestJson<{ episodes: PodcastEpisode[]; total: number; hasMore: boolean }>(
+      `/api/podcasts/followed/latest?limit=${limit}&offset=${offset}`
+    ),
+
+  savePodcastProgress: (episodeId: string, positionSec: number, completed?: boolean, keepalive = false) => {
+    const token = getDesktopApiToken();
+    if (keepalive) {
+      try {
+        void fetch(`/api/podcasts/episodes/${encodeURIComponent(episodeId)}/progress`, {
+          method: 'POST',
+          keepalive: true,
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { 'X-Styopify-Token': token } : {}),
+          },
+          body: JSON.stringify({ positionSec, completed }),
+        }).catch(() => {});
+      } catch {
+        // ignore keepalive failure
+      }
+      return Promise.resolve({ ok: true });
+    }
+    return requestJson<{ ok: boolean; episode: PodcastEpisode; continueListening: PodcastEpisode[] }>(
+      `/api/podcasts/episodes/${encodeURIComponent(episodeId)}/progress`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ positionSec, completed }),
+      }
+    );
+  },
+
+  downloadPodcastEpisode: (episodeId: string) =>
+    requestJson<{ ok: boolean; episode: PodcastEpisode; alreadyDownloaded?: boolean }>(
+      `/api/podcasts/episodes/${encodeURIComponent(episodeId)}/download`,
+      { method: 'POST' }
+    ),
+
+  deletePodcastDownload: (episodeId: string) =>
+    requestJson<{ ok: boolean; episode: PodcastEpisode }>(
+      `/api/podcasts/episodes/${encodeURIComponent(episodeId)}/download`,
+      { method: 'DELETE' }
+    ),
 
   createPreset: (name: string, config: AppSettings['audioConfig']) =>
     requestJson<{ presets: AudioPreset[]; createdId: string }>('/api/presets', {

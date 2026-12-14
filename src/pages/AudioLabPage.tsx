@@ -136,7 +136,8 @@ export function AudioLabPage({
   onDeletePreset,
   onSelectOutputDevice,
 }: AudioLabPageProps) {
-  const [section, setSection] = useState<AudioLabSection>('all');
+  const [section, setSection] = useState<AudioLabSection>('equalizer');
+  const [monitorOpen, setMonitorOpen] = useState(true);
   const [presetName, setPresetName] = useState('');
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [deviceMsg, setDeviceMsg] = useState<string | null>(null);
@@ -160,7 +161,7 @@ export function AudioLabPage({
   }, []);
 
   useEffect(() => {
-    if (!isPlaying) {
+    if (!isPlaying || (!monitorOpen && section !== 'mixer' && section !== 'all')) {
       setMeter(IDLE_METER);
       return;
     }
@@ -170,7 +171,7 @@ export function AudioLabPage({
       setMeter(audioEngine.getPeakLevelDb());
     }, intervalMs);
     return () => clearInterval(timer);
-  }, [isPlaying, performanceMode]);
+  }, [isPlaying, performanceMode, monitorOpen, section]);
 
   const updateMixer = (next: AudioMixerConfig) => {
     setMixer(next);
@@ -284,6 +285,21 @@ export function AudioLabPage({
   const rmsPct = Math.max(0, Math.min(100, ((meter.rmsDb + 60) / 60) * 100));
   const peakPct = Math.max(0, Math.min(100, ((meter.peakDb + 60) / 60) * 100));
 
+  const uniquePresets = useMemo(() => {
+    const seen = new Set<string>();
+    const out: AudioPreset[] = [];
+    for (const p of presets) {
+      const k = p.name.trim().toLowerCase();
+      if (!seen.has(k) || activePresetId === p.id) {
+        if (!seen.has(k)) {
+          seen.add(k);
+          out.push(p);
+        }
+      }
+    }
+    return out;
+  }, [presets, activePresetId]);
+
   const showSection = (target: Exclude<AudioLabSection, 'all'>) =>
     section === 'all' || section === target;
 
@@ -294,13 +310,13 @@ export function AudioLabPage({
         <div>
           <h1 className="font-display text-2xl font-bold tracking-tight">Audio Lab</h1>
           <p className="text-xs text-[var(--styopify-text-muted)] mt-1">
-            Styopify DSP console — interactive 10-band EQ curve, 3D Stage Room, Transitions Studio, Mono downmix, and real-time multi-bus mixer.
+            Make it sound like you. Shape the tone, space, and flow of your music.
           </p>
         </div>
 
         <div className="flex items-center gap-3">
-          <div className="px-3.5 py-2 bg-[#1c1c1e] border border-white/10 rounded-xl flex items-center gap-3">
-            <span className="text-xs font-medium">DSP Equalizer</span>
+          <div className="px-3.5 py-2 rounded-xl flex items-center gap-3">
+            <span className="text-xs font-medium">Equalizer</span>
             <ToggleSwitch
               id="toggle-dsp-eq"
               size="sm"
@@ -312,22 +328,22 @@ export function AudioLabPage({
           <button
             type="button"
             onClick={handleReset}
-            className="px-3.5 py-2 text-xs font-medium bg-[#1c1c1e] border border-white/10 hover:bg-[#29292d] flex items-center gap-1.5"
+            className="px-3.5 py-2 text-xs font-medium hover:bg-[var(--styopify-surface-elevated)] flex items-center gap-1.5"
             style={{ borderRadius: 'var(--styopify-radius-sm)' }}
           >
-            <RotateCcw size={13} /> Reset Flat
+            <RotateCcw size={13} /> Reset sound
           </button>
         </div>
       </div>
 
       {statusMsg && (
-        <div className="px-4 py-2.5 bg-[#1c1c1e] border border-white/10 rounded-xl text-xs text-[var(--styopify-text-muted)]">
+        <div className="px-4 py-2.5 rounded-xl text-xs text-[var(--styopify-text-muted)]">
           {statusMsg}
         </div>
       )}
 
       {/* Status cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3" role="tablist" aria-label="Audio Lab Modules">
+      <div className="studio-sections" role="group" aria-label="Audio controls">
         {(
           [
             {
@@ -367,18 +383,17 @@ export function AudioLabPage({
             <button
               key={card.id}
               type="button"
-              role="tab"
-              aria-selected={active}
-              onClick={() => setSection(active ? 'all' : card.id)}
-              className="p-4 text-left bg-[#1c1c1e] border transition-colors flex flex-col justify-between gap-3"
+              aria-pressed={active}
+              onClick={() => setSection(card.id)}
+              className="p-4 text-left bg-[var(--styopify-surface)] border transition-colors flex flex-col justify-between gap-3"
               style={{
                 borderRadius: 'var(--styopify-radius)',
-                borderColor: active ? accentColor : 'rgba(255,255,255,0.1)',
+                borderColor: active ? accentColor : 'var(--styopify-border)',
               }}
             >
               <div className="flex items-center justify-between">
-                <span className="w-9 h-9 rounded-full bg-[#0d0d0e] border border-white/10 flex items-center justify-center">
-                  <Icon size={16} style={{ color: active ? accentColor : '#f4f4f6' }} />
+                <span className="w-9 h-9 rounded-full bg-[var(--styopify-surface-elevated)] border border-[var(--styopify-border)] flex items-center justify-center">
+                  <Icon size={16} style={{ color: active ? accentColor : 'var(--styopify-text)' }} />
                 </span>
                 {active && (
                   <span className="text-[10px] font-mono-tabular font-semibold" style={{ color: accentColor }}>
@@ -397,10 +412,25 @@ export function AudioLabPage({
         })}
       </div>
 
+      <div className="space-y-5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="text-xs font-semibold uppercase tracking-wider text-[var(--styopify-text-muted)]">
+            Live Post-DSP Output Analyzer &amp; Signal Monitor
+          </div>
+          <button
+            type="button"
+            onClick={() => setMonitorOpen((v) => !v)}
+            aria-expanded={monitorOpen}
+            className="text-[11px] font-medium px-2.5 py-1 rounded-md border border-[var(--styopify-border)] bg-[var(--styopify-surface-elevated)] text-[var(--styopify-text-muted)] hover:text-[var(--styopify-text)]"
+          >
+            {monitorOpen ? 'Minimize Monitor' : 'Expand Monitor'}
+          </button>
+        </div>
+        {monitorOpen && <div className="space-y-5">
       {/* Live Output Spectrum + Peak / RMS dB Meter (Always flat when paused) */}
-      <section className="p-5 bg-[#1c1c1e] border border-white/10 space-y-4" style={{ borderRadius: 'var(--styopify-radius)' }}>
+      <section className="p-5 space-y-4" style={{ borderRadius: 'var(--styopify-radius)' }}>
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-          <span className="font-semibold">Live Post-DSP Output Analyzer</span>
+          <span className="font-semibold">Live output</span>
           <span className="font-mono-tabular text-[var(--styopify-text-muted)]">
             {isPlaying
               ? `RMS ${meter.rmsDb.toFixed(1)} dB · Peak ${meter.peakDb.toFixed(1)} dB · ${meter.lufs.toFixed(1)} LUFS${
@@ -410,7 +440,7 @@ export function AudioLabPage({
           </span>
         </div>
 
-        <div className="p-3 bg-[#0d0d0e] border border-white/10 rounded-xl">
+        <div className="p-3 bg-[var(--styopify-surface-elevated)] border border-[var(--styopify-border)] rounded-xl">
           <SpectrumCanvas
             isPlaying={isPlaying}
             accentColor={accentColor}
@@ -471,7 +501,7 @@ export function AudioLabPage({
       {/* HONEST AUDIO PATH INSPECTOR + MIXGUARD DIAGNOSTICS */}
       <section
         aria-label="Audio Path Inspector"
-        className="p-5 bg-[#1c1c1e] border border-white/10 space-y-4"
+        className="p-5 space-y-4"
         style={{ borderRadius: 'var(--styopify-radius)' }}
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -485,7 +515,7 @@ export function AudioLabPage({
             </p>
           </div>
           <div className="flex items-center gap-2">
-            <span className="px-2.5 py-1 text-[11px] font-mono-tabular bg-[#0d0d0e] border border-white/10 rounded-lg text-[var(--styopify-text-muted)] flex items-center gap-1.5">
+            <span className="px-2.5 py-1 text-[11px] font-mono-tabular bg-[var(--styopify-surface-elevated)] border border-[var(--styopify-border)] rounded-lg text-[var(--styopify-text-muted)] flex items-center gap-1.5">
               <ShieldCheck size={12} className="text-emerald-400" />
               MixGuard: {mixGuardStats.repairsApplied === 0 ? 'Healthy' : `${mixGuardStats.repairsApplied} auto-repaired`}
             </span>
@@ -496,7 +526,7 @@ export function AudioLabPage({
           {audioPath.stages.map((stage, idx) => (
             <div
               key={stage.label}
-              className="p-3 bg-[#0d0d0e] border border-white/10 space-y-1"
+              className="p-3 bg-[var(--styopify-surface-elevated)] border border-[var(--styopify-border)] space-y-1"
               style={{ borderRadius: 'var(--styopify-radius-sm)' }}
             >
               <div className="flex items-center justify-between gap-2">
@@ -515,19 +545,19 @@ export function AudioLabPage({
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-1 text-[11px]">
-          <div className="p-3 bg-[#0d0d0e] border border-white/10 rounded-lg space-y-0.5">
+          <div className="p-3 bg-[var(--styopify-surface-elevated)] border border-[var(--styopify-border)] rounded-lg space-y-0.5">
             <div className="text-[10px] uppercase tracking-wider text-[var(--styopify-text-muted)]">
               Sample Rate &amp; Resampling
             </div>
             <div className="font-mono-tabular font-medium">{audioPath.resamplingSummary}</div>
           </div>
-          <div className="p-3 bg-[#0d0d0e] border border-white/10 rounded-lg space-y-0.5">
+          <div className="p-3 bg-[var(--styopify-surface-elevated)] border border-[var(--styopify-border)] rounded-lg space-y-0.5">
             <div className="text-[10px] uppercase tracking-wider text-[var(--styopify-text-muted)]">
               Output Pipeline
             </div>
             <div className="font-medium">{audioPath.outputPipelineLabel}</div>
           </div>
-          <div className="p-3 bg-[#0d0d0e] border border-white/10 rounded-lg space-y-0.5">
+          <div className="p-3 bg-[var(--styopify-surface-elevated)] border border-[var(--styopify-border)] rounded-lg space-y-0.5">
             <div className="text-[10px] uppercase tracking-wider text-[var(--styopify-text-muted)]">
               Bit-Perfect Status
             </div>
@@ -536,14 +566,17 @@ export function AudioLabPage({
         </div>
       </section>
 
+        </div>}
+      </div>
+
       {/* SECTION 1: INTERACTIVE 10-BAND EQ CURVE + PRESETS */}
       {showSection('equalizer') && (
-        <section className="p-5 bg-[#1c1c1e] border border-white/10 space-y-5" style={{ borderRadius: 'var(--styopify-radius)' }}>
+        <section className="p-5 space-y-5" style={{ borderRadius: 'var(--styopify-radius)' }}>
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 className="font-display text-sm font-bold">10-Band Parametric Graphic Equalizer</h2>
+              <h2 className="font-display text-sm font-bold">Equalizer</h2>
               <p className="text-[11px] text-[var(--styopify-text-muted)]">
-                Wired directly to 10 live Web Audio BiquadFilterNodes (-12 dB to +12 dB).
+                Fine-tune ten frequency bands, or start with a preset.
               </p>
             </div>
             <form onSubmit={handleSavePreset} className="flex items-center gap-2">
@@ -553,7 +586,7 @@ export function AudioLabPage({
                 aria-label="Custom preset name"
                 value={presetName}
                 onChange={(e) => setPresetName(e.target.value)}
-                className="px-3 py-1.5 text-xs bg-[#0d0d0e] border border-white/15 w-44"
+                className="px-3 py-1.5 text-xs bg-[var(--styopify-surface-elevated)] border border-white/15 w-44"
                 style={{ borderRadius: 'var(--styopify-radius-sm)' }}
               />
               <button
@@ -572,15 +605,15 @@ export function AudioLabPage({
           </div>
 
           <div className="flex flex-wrap gap-1.5">
-            {presets.map((preset) => {
+            {uniquePresets.map((preset) => {
               const active = activePresetId === preset.id;
               return (
                 <div
                   key={preset.id}
-                  className="flex items-center bg-[#0d0d0e] border overflow-hidden"
+                  className="flex items-center bg-[var(--styopify-surface-elevated)] border overflow-hidden"
                   style={{
                     borderRadius: 'var(--styopify-radius-sm)',
-                    borderColor: active ? accentColor : 'rgba(255,255,255,0.12)',
+                    borderColor: active ? accentColor : 'var(--styopify-border)',
                   }}
                 >
                   <button
@@ -596,7 +629,7 @@ export function AudioLabPage({
                       type="button"
                       onClick={() => void onDeletePreset(preset.id)}
                       aria-label={`Delete preset ${preset.name}`}
-                      className="px-2 py-1.5 text-[var(--styopify-text-muted)] hover:text-red-400 border-l border-white/10"
+                      className="px-2 py-1.5 text-[var(--styopify-text-muted)] hover:text-red-400 border-l border-[var(--styopify-border)]"
                     >
                       <Trash2 size={12} />
                     </button>
@@ -641,7 +674,7 @@ export function AudioLabPage({
           </div>
 
           {/* Headphone Compensation Profiles + Per-Device Profile Persistence */}
-          <div className="pt-4 border-t border-white/10 space-y-3">
+          <div className="pt-4 border-t border-[var(--styopify-border)] space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 className="text-xs font-bold flex items-center gap-1.5">
@@ -655,7 +688,7 @@ export function AudioLabPage({
               <button
                 type="button"
                 onClick={handleSaveCurrentDeviceProfile}
-                className="px-3 py-1.5 text-[11px] font-medium bg-[#0d0d0e] border border-white/15 hover:bg-white/10 flex items-center gap-1.5"
+                className="px-3 py-1.5 text-[11px] font-medium bg-[var(--styopify-surface-elevated)] border border-white/15 hover:bg-white/10 flex items-center gap-1.5"
                 style={{ borderRadius: 'var(--styopify-radius-sm)' }}
               >
                 <Save size={12} />
@@ -671,7 +704,7 @@ export function AudioLabPage({
                     key={hp.id}
                     type="button"
                     onClick={() => applyHeadphoneProfile(hp)}
-                    className="p-3 text-left bg-[#0d0d0e] border transition-colors hover:bg-white/5 space-y-1"
+                    className="p-3 text-left bg-[var(--styopify-surface-elevated)] border transition-colors hover:bg-white/5 space-y-1"
                     style={{
                       borderRadius: 'var(--styopify-radius-sm)',
                       borderColor: isSelected ? accentColor : 'rgba(255,255,255,0.1)',
@@ -697,7 +730,7 @@ export function AudioLabPage({
       {/* SECTION 2: 3D STAGE ROOM + MONO AUDIO + HONEST SURROUND CAPABILITY */}
       {showSection('effects') && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-          <section className="p-5 bg-[#1c1c1e] border border-white/10 space-y-4" style={{ borderRadius: 'var(--styopify-radius)' }}>
+          <section className="p-5 space-y-4" style={{ borderRadius: 'var(--styopify-radius)' }}>
             <StageRoomCanvas
               enabled={stageEnabled}
               sources={stageSources}
@@ -709,7 +742,7 @@ export function AudioLabPage({
 
           <div className="space-y-4">
             {/* Mono Audio Downmix Card (Matching Screenshot #1) */}
-            <section className="p-4 bg-[#1c1c1e] border border-white/10 flex items-center justify-between gap-3" style={{ borderRadius: 'var(--styopify-radius)' }}>
+            <section className="p-4 flex items-center justify-between gap-3" style={{ borderRadius: 'var(--styopify-radius)' }}>
               <div className="flex items-center gap-3">
                 <span className="w-8 h-8 rounded-full bg-white/90 text-black flex items-center justify-center shrink-0">
                   <Disc3 size={15} />
@@ -731,7 +764,7 @@ export function AudioLabPage({
             </section>
 
             {/* Stereo/Orbit Panning, Reverb, Bass Shelf, Preamp, Speed */}
-            <section className="p-5 bg-[#1c1c1e] border border-white/10 space-y-4" style={{ borderRadius: 'var(--styopify-radius)' }}>
+            <section className="p-5 space-y-4" style={{ borderRadius: 'var(--styopify-radius)' }}>
               <h3 className="font-display text-sm font-bold">Spatial Pan, Acoustics &amp; Speed</h3>
               <div className="grid grid-cols-3 gap-2">
                 {(['off', '3d', '8d'] as SpatialMode[]).map((mode) => {
@@ -744,8 +777,8 @@ export function AudioLabPage({
                       className="py-1.5 text-xs font-semibold border transition-colors"
                       style={{
                         borderRadius: 'var(--styopify-radius-sm)',
-                        borderColor: active ? accentColor : 'rgba(255,255,255,0.12)',
-                        backgroundColor: active ? accentColor : '#0d0d0e',
+                        borderColor: active ? accentColor : 'var(--styopify-border)',
+                        backgroundColor: active ? accentColor : 'var(--styopify-surface-elevated)',
                         color: active ? 'var(--styopify-accent-ink)' : 'var(--styopify-text-muted)',
                       }}
                     >
@@ -876,7 +909,7 @@ export function AudioLabPage({
             </section>
 
             {/* Honest Surround / Spatial Hardware Capability Readout (Matching Screenshot #1) */}
-            <section className="p-4 bg-[#1c1c1e] border border-white/10 space-y-2.5" style={{ borderRadius: 'var(--styopify-radius)' }}>
+            <section className="p-4 space-y-2.5" style={{ borderRadius: 'var(--styopify-radius)' }}>
               <div className="text-sm font-semibold">Spatial &amp; Surround Hardware Status</div>
               <p className="text-[11px] text-[var(--styopify-text-muted)] leading-relaxed">
                 Desktop Chromium/Electron outputs stereo Web Audio DSP (3D Stage Room, Stereo/Orbit Pan, Reverb, Mono Downmix). Proprietary Dolby Atmos bitstream passthrough is not decoded natively inside the browser engine.
@@ -921,7 +954,7 @@ export function AudioLabPage({
 
       {/* SECTION 4: SOUND MIXER (TWIN VERTICAL STEREO METERS + 4-BUS CROSSOVER + OUTPUT DEVICE) */}
       {showSection('mixer') && (
-        <section className="p-5 bg-[#1c1c1e] border border-white/10 space-y-4" style={{ borderRadius: 'var(--styopify-radius)' }}>
+        <section className="p-5 space-y-4" style={{ borderRadius: 'var(--styopify-radius)' }}>
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="font-display text-sm font-bold flex items-center gap-2">
@@ -943,7 +976,7 @@ export function AudioLabPage({
               <button
                 type="button"
                 onClick={() => updateMixer({ ...DEFAULT_MIXER_CONFIG, enabled: mixer.enabled })}
-                className="px-2.5 py-1 text-[11px] bg-[#0d0d0e] border border-white/15"
+                className="px-2.5 py-1 text-[11px] bg-[var(--styopify-surface-elevated)] border border-white/15"
                 style={{ borderRadius: 'var(--styopify-radius-sm)' }}
               >
                 Reset Buses
@@ -970,7 +1003,7 @@ export function AudioLabPage({
               return (
                 <div
                   key={ch.key}
-                  className="p-3.5 bg-[#0d0d0e] border border-white/10 space-y-3"
+                  className="p-3.5 bg-[var(--styopify-surface-elevated)] border border-[var(--styopify-border)] space-y-3"
                   style={{ borderRadius: 'var(--styopify-radius-sm)' }}
                 >
                   <div className="flex items-center justify-between gap-2">
@@ -987,7 +1020,7 @@ export function AudioLabPage({
                         className={`px-1.5 py-0.5 text-[10px] font-bold rounded border ${
                           bus.muted
                             ? 'bg-red-500/20 border-red-400 text-red-300'
-                            : 'bg-[#1c1c1e] border-white/10 text-[var(--styopify-text-muted)]'
+                            : 'bg-[var(--styopify-surface)] border-[var(--styopify-border)] text-[var(--styopify-text-muted)]'
                         }`}
                       >
                         M
@@ -998,7 +1031,7 @@ export function AudioLabPage({
                         className={`px-1.5 py-0.5 text-[10px] font-bold rounded border ${
                           bus.solo
                             ? 'bg-amber-500/20 border-amber-400 text-amber-300'
-                            : 'bg-[#1c1c1e] border-white/10 text-[var(--styopify-text-muted)]'
+                            : 'bg-[var(--styopify-surface)] border-[var(--styopify-border)] text-[var(--styopify-text-muted)]'
                         }`}
                       >
                         S
@@ -1061,7 +1094,7 @@ export function AudioLabPage({
 
             {/* Master Bus + Output Device */}
             <div
-              className="p-3.5 bg-[#0d0d0e] border border-white/10 space-y-3"
+              className="p-3.5 bg-[var(--styopify-surface-elevated)] border border-[var(--styopify-border)] space-y-3"
               style={{ borderRadius: 'var(--styopify-radius-sm)' }}
             >
               <div>
@@ -1097,7 +1130,7 @@ export function AudioLabPage({
                   className="styopify-slider w-full"
                 />
               </div>
-              <div className="space-y-1 pt-1 border-t border-white/10">
+              <div className="space-y-1 pt-1 border-t border-[var(--styopify-border)]">
                 <label htmlFor="output-device-select" className="text-[10px] text-[var(--styopify-text-muted)] flex items-center gap-1">
                   <Speaker size={11} style={{ color: accentColor }} /> Output Device
                 </label>
@@ -1105,7 +1138,7 @@ export function AudioLabPage({
                   id="output-device-select"
                   value={preferredOutputDeviceId}
                   onChange={(e) => void handleDeviceChange(e.target.value)}
-                  className="w-full px-2 py-1 text-[11px] bg-[#1c1c1e] border border-white/15 rounded"
+                  className="w-full px-2 py-1 text-[11px] bg-[var(--styopify-surface)] border border-white/15 rounded"
                 >
                   <option value="default">System Default</option>
                   {devices.map((d, idx) => (

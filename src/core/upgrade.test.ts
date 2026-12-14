@@ -80,8 +80,11 @@ test('resolveStyopifyDiscordAppId validates snowflake IDs and bundles official S
 });
 
 test('LocalDiscordRpcClient honors pause clear grace period and cancels clear on rapid resume', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'styopify-discord-grace-'));
-  const socketPath = path.join(tmpDir, 'discord-ipc-0');
+  const isWin = process.platform === 'win32';
+  const tmpDir = isWin ? null : fs.mkdtempSync(path.join(os.tmpdir(), 'styopify-discord-grace-'));
+  const socketPath = isWin
+    ? `\\\\.\\pipe\\styopify-discord-grace-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
+    : path.join(tmpDir!, 'discord-ipc-0');
   const clearFrames: number[] = [];
 
   const server = net.createServer((conn) => {
@@ -153,12 +156,15 @@ test('LocalDiscordRpcClient honors pause clear grace period and cancels clear on
       isPlaying: false,
       config: { clientId: '123456789012345678', clearOnPause: true },
     });
-    await new Promise((r) => setTimeout(r, 130));
+    const clearDeadline = Date.now() + 700;
+    while (clearFrames.length === 0 && Date.now() < clearDeadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
     assert.ok(clearFrames.length >= 1, 'Sustained pause after grace period must clear presence');
   } finally {
     client.disconnect();
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 

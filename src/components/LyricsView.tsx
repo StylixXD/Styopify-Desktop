@@ -12,10 +12,12 @@ import {
   RefreshCw,
   RotateCcw,
   Upload,
+  Wand2,
 } from 'lucide-react';
 import { api } from '../api/client';
 import { romanizeLyricLine } from '../core/desktopParityLogic';
-import { parseAnyLyricsToCanonical } from '../core/lyricsEngine';
+import { analyzeAudioUrlForLyricsAutoSync, type AutoSyncProposal } from '../core/lyricsAutoSync';
+import { findActiveLyricState, parseAnyLyricsToCanonical } from '../core/lyricsEngine';
 import { exportLyricsToLrc, parseLrcLyrics } from '../core/lrcParser';
 import type {
   LyricsAnimationStyle,
@@ -31,6 +33,8 @@ interface LyricsViewProps {
   accentColor: string;
   rtlAuto: boolean;
   compact?: boolean;
+  /** Immersive stage mode: lyrics only, no toolbar, no translation/romanization, silent auto-fetch. */
+  minimal?: boolean;
   lyricsStyle?: LyricsAnimationStyle;
   lyricsTextSize?: 'sm' | 'md' | 'lg' | 'xl';
   lyricsLineSpacing?: 'compact' | 'normal' | 'relaxed';
@@ -50,9 +54,11 @@ interface LyricsViewProps {
   ) => Promise<void>;
   onFetchOnlineLyrics: (
     track: Track,
-    forceRefresh?: boolean
+    forceRefresh?: boolean,
+    options?: { syncedOnly?: boolean }
   ) => Promise<{
     ok: boolean;
+    synced?: boolean;
     message: string;
     attempts?: LyricsProviderAttempt[];
     candidates?: LyricsCandidateSummary[];
@@ -66,6 +72,7 @@ export function LyricsView({
   accentColor,
   rtlAuto,
   compact = false,
+  minimal = false,
   lyricsStyle = 'apple',
   lyricsTextSize = 'lg',
   lyricsLineSpacing = 'normal',
@@ -92,6 +99,9 @@ export function LyricsView({
   const [localTranslateOn, setLocalTranslateOn] = useState(showTranslation);
   const [translations, setTranslations] = useState<string[]>([]);
   const [translating, setTranslating] = useState(false);
+  const [autoSyncing, setAutoSyncing] = useState(false);
+  const [autoSyncProposal, setAutoSyncProposal] = useState<AutoSyncProposal | null>(null);
+  const [previousOffsetForUndo, setPreviousOffsetForUndo] = useState<number | null>(null);
   const activeLineRef = useRef<HTMLButtonElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -107,6 +117,8 @@ export function LyricsView({
     setCandidates([]);
     setAttribution(track?.lyricsProvider || '');
     setTranslations([]);
+    setAutoSyncProposal(null);
+    setPreviousOffsetForUndo(null);
   }, [track?.id, track?.lyricsRaw, track?.lyricsOffsetMs, track?.lyricsProvider]);
 
   const canonical = useMemo(
@@ -114,32 +126,18 @@ export function LyricsView({
     [track?.lyricsRaw]
   );
 
-  // Compute active line + active word/syllable index from canonical document
+  // Lyrics retrieval is owned by the application-level playback lifecycle
+  // (independent of whether this component is mounted). The stage only renders
+  // the result and keeps manual Fetch Lyrics as a recovery action.
+
+  // O(log n) binary search for active line + word/syllable index with word endSec progress
   const active = useMemo(() => {
-    const adjusted = currentTime + offsetMs / 1000;
-    if (canonical.timing === 'plain' || canonical.lines.length === 0) {
-      return { lineIndex: -1, wordIndex: -1 };
-    }
-    let lineIndex = -1;
-    for (let i = 0; i < canonical.lines.length; i++) {
-      const t = canonical.lines[i].timeSec;
-      if (t !== null && adjusted >= t) {
-        lineIndex = i;
-      } else if (t !== null && adjusted < t) {
-        break;
-      }
-    }
-    let wordIndex = -1;
-    if (lineIndex >= 0) {
-      const words = canonical.lines[lineIndex].words;
-      if (words && words.length > 0) {
-        for (let w = 0; w < words.length; w++) {
-          if (adjusted >= words[w].startSec) wordIndex = w;
-          else break;
-        }
-      }
-    }
-    return { lineIndex, wordIndex };
+    const state = findActiveLyricState(canonical, currentTime, offsetMs);
+    return {
+      lineIndex: state.lineIndex,
+      wordIndex: state.activeWordIndex,
+      wordProgress: state.wordProgress,
+    };
   }, [canonical, currentTime, offsetMs]);
 
   useEffect(() => {
@@ -186,7 +184,15 @@ export function LyricsView({
   const isRtl = rtlAuto && canonical.isRtl;
   const highlightColor = lyricsAccentColor || accentColor;
 
-  const sizeClass = compact
+  const sizeClass = minimal
+    ? lyricsTextSize === 'sm'
+      ? 'text-xl sm:text-2xl'
+      : lyricsTextSize === 'md'
+        ? 'text-2xl sm:text-3xl'
+        : lyricsTextSize === 'xl'
+          ? 'text-4xl sm:text-5xl'
+          : 'text-3xl sm:text-4xl'
+    : compact
     ? lyricsTextSize === 'sm'
       ? 'text-sm sm:text-base'
       : lyricsTextSize === 'md'
@@ -217,9 +223,57 @@ export function LyricsView({
         : 'text-left origin-left';
 
   const handleOffsetChange = async (nextOffset: number) => {
-    const clamped = Math.max(-2500, Math.min(2500, nextOffset));
+    const clamped = Math.max(-4000, Math.min(4000, nextOffset));
     setOffsetMs(clamped);
     await onUpdateTrackLyrics(track.id, track.lyricsRaw, track.lyricsProvider, clamped);
+  };
+
+  const directAudioUrl =
+    track.streamUrl && !track.streamUrl.startsWith('yt-embed://')
+      ? track.streamUrl
+      : track.sourceType === 'local'
+        ? `/api/tracks/${encodeURIComponent(track.id)}/stream`
+        : '';
+
+  const canRunAutoSync = canonical.timing !== 'plain' && canonical.lines.length >= 3 && Boolean(directAudioUrl);
+
+  const handleRunAutoSync = async () => {
+    if (!canRunAutoSync || autoSyncing) return;
+    setAutoSyncing(true);
+    setAutoSyncProposal(null);
+    setStatusMsg(null);
+    try {
+      const proposal = await analyzeAudioUrlForLyricsAutoSync(
+        directAudioUrl,
+        canonical.lines,
+        offsetMs
+      );
+      setAutoSyncProposal(proposal);
+    } catch (err) {
+      setStatusMsg(
+        err instanceof Error ? `Auto Sync failed: ${err.message}` : 'Auto Sync could not decode this audio stream.'
+      );
+    } finally {
+      setAutoSyncing(false);
+    }
+  };
+
+  const handleApplyAutoSync = async () => {
+    if (!autoSyncProposal) return;
+    setPreviousOffsetForUndo(offsetMs);
+    await handleOffsetChange(autoSyncProposal.recommendedOffsetMs);
+    setStatusMsg(
+      `Applied Auto Sync offset (${autoSyncProposal.recommendedOffsetMs > 0 ? '+' : ''}${autoSyncProposal.recommendedOffsetMs} ms).`
+    );
+    setAutoSyncProposal(null);
+  };
+
+  const handleUndoAutoSync = async () => {
+    if (previousOffsetForUndo === null) return;
+    const prev = previousOffsetForUndo;
+    setPreviousOffsetForUndo(null);
+    await handleOffsetChange(prev);
+    setStatusMsg(`Restored previous sync offset (${prev > 0 ? '+' : ''}${prev} ms).`);
   };
 
   const handleSaveDraft = async () => {
@@ -320,7 +374,10 @@ export function LyricsView({
   const handleOnlineLookup = async (forceRefresh = false) => {
     setFetching(true);
     setStatusMsg(null);
-    const res = await onFetchOnlineLyrics(track, forceRefresh);
+    // If the track already shows plain lyrics, a manual refresh should ask for a
+    // timed version instead of re-saving the same plain text.
+    const wantsSyncedUpgrade = canonical.lines.length > 0 && canonical.timing === 'plain';
+    const res = await onFetchOnlineLyrics(track, forceRefresh, { syncedOnly: wantsSyncedUpgrade });
     if (res.candidates && res.candidates.length > 0) {
       setCandidates(res.candidates);
     }
@@ -355,7 +412,9 @@ export function LyricsView({
   const isSynced = canonical.timing !== 'plain' && hasLines;
 
   return (
-    <div className={`flex flex-col h-full ${compact ? '' : 'max-w-4xl mx-auto w-full'}`}>
+    <div className={`flex flex-col h-full ${compact || minimal ? '' : 'max-w-4xl mx-auto w-full'}`}>
+      {!minimal && (
+        <>
       {/* Header Controls */}
       <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-[var(--styopify-border)]">
         <div className="min-w-0">
@@ -475,7 +534,7 @@ export function LyricsView({
         </div>
       </div>
 
-      {/* Lyrics Provider & Manual File Upload Panel */}
+      {/* Mochy-style Lyrics Provider & Manual File Upload Panel */}
       {sourceSheetOpen && (
         <div
           className="mt-3 p-4 bg-[#1c1c1e] border border-white/10 space-y-3"
@@ -560,8 +619,8 @@ export function LyricsView({
           <input
             id="lyrics-offset-slider"
             type="range"
-            min={-2500}
-            max={2500}
+            min={-4000}
+            max={4000}
             step={50}
             value={offsetMs}
             onChange={(e) => void handleOffsetChange(Number(e.target.value))}
@@ -586,6 +645,32 @@ export function LyricsView({
               className="p-1 text-[var(--styopify-text-muted)] hover:text-[var(--styopify-text)]"
             >
               <RotateCcw size={13} />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => void handleRunAutoSync()}
+            disabled={!canRunAutoSync || autoSyncing}
+            title={
+              canRunAutoSync
+                ? 'Analyze audio onsets and suggest a timing offset (preview before applying)'
+                : !isSynced
+                  ? 'Requires time-synced lyrics'
+                  : 'Requires a direct audio stream or local file (unavailable in YouTube embed mode)'
+            }
+            className="px-2.5 py-1 text-[11px] font-medium bg-[var(--styopify-surface-elevated)] hover:opacity-90 border border-[var(--styopify-border)] disabled:opacity-40 flex items-center gap-1.5 whitespace-nowrap styopify-transition"
+            style={{ borderRadius: 'var(--styopify-radius-sm)' }}
+          >
+            {autoSyncing ? <RefreshCw size={11} className="animate-spin" /> : <Wand2 size={11} />}
+            {autoSyncing ? 'Analyzing...' : 'Auto Sync'}
+          </button>
+          {previousOffsetForUndo !== null && (
+            <button
+              type="button"
+              onClick={() => void handleUndoAutoSync()}
+              className="px-2 py-1 text-[11px] font-medium text-amber-300 bg-amber-500/10 border border-amber-400/30 rounded whitespace-nowrap hover:bg-amber-500/20"
+            >
+              Undo Auto Sync
             </button>
           )}
         </div>
@@ -616,6 +701,81 @@ export function LyricsView({
 
         {statusMsg && <div className="text-xs text-emerald-400">{statusMsg}</div>}
       </div>
+
+      {/* Optional Auto Sync Preview Card — Never Auto-Overwrites */}
+      {autoSyncProposal && (
+        <div
+          className="mt-3 p-3.5 bg-[var(--styopify-surface-elevated)] border border-[var(--styopify-border)] space-y-2.5 text-xs"
+          style={{ borderRadius: 'var(--styopify-radius)' }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Wand2 size={14} style={{ color: accentColor }} />
+              <span className="font-semibold">
+                Suggested Offset:{' '}
+                <span className="font-mono-tabular">
+                  {autoSyncProposal.recommendedOffsetMs > 0
+                    ? `+${autoSyncProposal.recommendedOffsetMs} ms`
+                    : `${autoSyncProposal.recommendedOffsetMs} ms`}
+                </span>
+              </span>
+              <span
+                className={`px-1.5 py-0.5 text-[10px] font-mono-tabular rounded ${
+                  autoSyncProposal.confidence >= 55
+                    ? 'bg-emerald-500/15 text-emerald-300'
+                    : autoSyncProposal.confidence >= 25
+                      ? 'bg-amber-500/15 text-amber-300'
+                      : 'bg-white/10 text-[var(--styopify-text-muted)]'
+                }`}
+              >
+                {autoSyncProposal.confidence}% confidence
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setAutoSyncProposal(null)}
+                className="px-2.5 py-1 text-[11px] font-medium bg-white/5 hover:bg-white/10 border border-[var(--styopify-border)]"
+                style={{ borderRadius: 'var(--styopify-radius-sm)' }}
+              >
+                Dismiss
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleApplyAutoSync()}
+                className="px-3 py-1 text-[11px] font-semibold flex items-center gap-1"
+                style={{
+                  borderRadius: 'var(--styopify-radius-sm)',
+                  backgroundColor: accentColor,
+                  color: 'var(--styopify-accent-ink)',
+                }}
+              >
+                <Check size={12} /> Apply Offset
+              </button>
+            </div>
+          </div>
+
+          <p className="text-[11px] text-[var(--styopify-text-muted)]">
+            {autoSyncProposal.reason} (Analyzed {autoSyncProposal.analyzedDurationSec.toFixed(0)}s ·{' '}
+            {autoSyncProposal.matchedLines} lines)
+          </p>
+
+          {autoSyncProposal.previewLines.length > 0 && (
+            <div className="space-y-1 pt-1 border-t border-[var(--styopify-border)]/60">
+              {autoSyncProposal.previewLines.map((pl, idx) => (
+                <div key={idx} className="flex items-center justify-between gap-3 text-[11px]">
+                  <span className="truncate text-[var(--styopify-text)]/85">{pl.text}</span>
+                  <span className="font-mono-tabular text-[var(--styopify-text-muted)] shrink-0">
+                    {pl.beforeSec.toFixed(2)}s → {pl.afterSec.toFixed(2)}s
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+        </>
+      )}
 
       {/* Main Lyrics Body or Editor */}
       {editing ? (
@@ -657,10 +817,21 @@ export function LyricsView({
       ) : (
         <div
           dir={isRtl ? 'rtl' : 'ltr'}
-          className={`flex-1 overflow-y-auto py-8 ${spacingClass} pr-2`}
+          className={`flex-1 overflow-y-auto overflow-x-hidden ${minimal ? 'py-4 px-1' : 'py-8 pr-2'} ${spacingClass}`}
           data-testid="lyrics-lines-container"
         >
           {!hasLines && (
+            minimal ? (
+              <div className="h-full min-h-[320px] flex flex-col items-center justify-center gap-4 text-center">
+                <div className="relative h-1 w-52 rounded-full bg-white/10 overflow-hidden text-white styopify-lyrics-search" />
+                <p className="text-sm font-medium text-white/75">
+                  {fetching ? 'Finding the words…' : 'Lyrics warming up'}
+                </p>
+                <p className="text-xs text-white/35">
+                  {track.title} · {track.artist}
+                </p>
+              </div>
+            ) : (
             <div className="py-12 text-center space-y-3">
               <p className="text-sm font-medium">No lyrics loaded for this track yet.</p>
               <p className="text-xs text-[var(--styopify-text-muted)]">
@@ -680,6 +851,7 @@ export function LyricsView({
                 <Globe size={13} /> {fetching ? 'Searching providers...' : 'Fetch Synced Lyrics'}
               </button>
             </div>
+            )
           )}
 
           {hasLines && (!isSynced || lyricsStyle === 'plain') && (
@@ -692,15 +864,19 @@ export function LyricsView({
                     <p
                       className={`font-display ${sizeClass} leading-relaxed ${
                         line.isBackground
-                          ? 'text-[var(--styopify-text-muted)] italic text-[0.82em]'
-                          : 'text-[var(--styopify-text)]/88'
+                          ? minimal
+                            ? 'text-white/45 italic text-[0.82em]'
+                            : 'text-[var(--styopify-text-muted)] italic text-[0.82em]'
+                          : minimal
+                            ? 'text-white/85'
+                            : 'text-[var(--styopify-text)]/88'
                       }`}
                     >
                       {line.text}
                     </p>
-                    {rom && <p className="text-xs italic text-[var(--styopify-text-muted)]">{rom}</p>}
+                    {rom && <p className="text-xs italic text-white/40">{rom}</p>}
                     {trans && trans !== line.text && (
-                      <p className="text-xs text-[var(--styopify-text-muted)]">{trans}</p>
+                      <p className="text-xs text-white/40">{trans}</p>
                     )}
                   </div>
                 );
@@ -772,6 +948,7 @@ export function LyricsView({
                     opacity: line.isBackground ? baseOpacity * 0.78 : baseOpacity,
                     filter: blurPx > 0 ? `blur(${blurPx}px)` : undefined,
                     transform: scaleTransform,
+                    textShadow: minimal ? '0 2px 26px rgba(0,0,0,0.78), 0 1px 3px rgba(0,0,0,0.6)' : undefined,
                   }}
                 >
                   <div>

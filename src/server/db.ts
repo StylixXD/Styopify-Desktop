@@ -12,6 +12,8 @@ import {
   type IntegrationConfig,
   type ListeningEvent,
   type ListeningStats,
+  type PodcastEpisode,
+  type PodcastShow,
   type StyopifyModule,
   type PlaybackPersistedState,
   type Playlist,
@@ -19,6 +21,9 @@ import {
   type Track,
   type WatchedFolder,
 } from '../core/types';
+import type { PlayLogPayload, PlayLogTrackMeta } from '../core/statsEngine';
+import type { ListeningEventStatus } from '../core/listeningSessionTracker';
+import type { ParsedPodcastFeed } from '../core/podcastParser';
 
 import {
   areTracksConservativeMatch,
@@ -134,6 +139,7 @@ export function migrateLegacyDatabaseIfNeeded(targetDataDir: string): { migrated
 export const DATA_DIR = resolveUserDataDir();
 export const DB_PATH = path.join(DATA_DIR, 'styopify.sqlite');
 export const ARTWORK_CACHE_DIR = path.join(DATA_DIR, 'artwork-cache');
+export const PODCAST_DOWNLOADS_DIR = path.join(DATA_DIR, 'podcasts');
 export const LIBRARY_ROOT = resolveLibraryRoot(DATA_DIR);
 
 let dbInstance: DatabaseSync | null = null;
@@ -514,6 +520,152 @@ export function runMigrations(db: DatabaseSync) {
       new Date().toISOString()
     );
   }
+
+  if (!applied.has(7)) {
+    const lhCols = db.prepare('PRAGMA table_info(listening_history)').all() as Array<{ name: string }>;
+    if (!lhCols.some((c) => c.name === 'session_id')) {
+      db.exec("ALTER TABLE listening_history ADD COLUMN session_id TEXT NOT NULL DEFAULT '';");
+    }
+    if (!lhCols.some((c) => c.name === 'expected_duration_sec')) {
+      db.exec("ALTER TABLE listening_history ADD COLUMN expected_duration_sec REAL NOT NULL DEFAULT 0;");
+    }
+    if (!lhCols.some((c) => c.name === 'status')) {
+      db.exec("ALTER TABLE listening_history ADD COLUMN status TEXT NOT NULL DEFAULT 'started';");
+    }
+    if (!lhCols.some((c) => c.name === 'estimated')) {
+      db.exec("ALTER TABLE listening_history ADD COLUMN estimated INTEGER NOT NULL DEFAULT 0;");
+    }
+    if (!lhCols.some((c) => c.name === 'updated_at')) {
+      db.exec("ALTER TABLE listening_history ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';");
+    }
+    if (!lhCols.some((c) => c.name === 'title_snapshot')) {
+      db.exec("ALTER TABLE listening_history ADD COLUMN title_snapshot TEXT NOT NULL DEFAULT '';");
+    }
+    if (!lhCols.some((c) => c.name === 'artist_snapshot')) {
+      db.exec("ALTER TABLE listening_history ADD COLUMN artist_snapshot TEXT NOT NULL DEFAULT '';");
+    }
+    if (!lhCols.some((c) => c.name === 'album_snapshot')) {
+      db.exec("ALTER TABLE listening_history ADD COLUMN album_snapshot TEXT NOT NULL DEFAULT '';");
+    }
+    if (!lhCols.some((c) => c.name === 'genre_snapshot')) {
+      db.exec("ALTER TABLE listening_history ADD COLUMN genre_snapshot TEXT NOT NULL DEFAULT '';");
+    }
+
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_listening_history_played_at ON listening_history(played_at);
+      CREATE INDEX IF NOT EXISTS idx_listening_history_track_id ON listening_history(track_id);
+      UPDATE listening_history
+      SET
+        status = CASE
+          WHEN completed = 1 THEN 'completed'
+          WHEN listened_sec >= 15 THEN 'meaningful'
+          ELSE 'started'
+        END,
+        estimated = CASE WHEN listened_sec <= 0 THEN 1 ELSE 0 END,
+        expected_duration_sec = COALESCE((SELECT t.duration_sec FROM tracks t WHERE t.id = listening_history.track_id), 0),
+        title_snapshot = COALESCE((SELECT t.title FROM tracks t WHERE t.id = listening_history.track_id), ''),
+        artist_snapshot = COALESCE((SELECT t.artist FROM tracks t WHERE t.id = listening_history.track_id), ''),
+        album_snapshot = COALESCE((SELECT t.album FROM tracks t WHERE t.id = listening_history.track_id), ''),
+        genre_snapshot = COALESCE((SELECT t.genre FROM tracks t WHERE t.id = listening_history.track_id), ''),
+        updated_at = COALESCE(NULLIF(updated_at, ''), played_at)
+      WHERE updated_at = '' OR title_snapshot = '';
+    `);
+
+    db.prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)').run(
+      7,
+      new Date().toISOString()
+    );
+  }
+
+  if (!applied.has(8)) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS podcast_shows (
+        id TEXT PRIMARY KEY,
+        feed_url TEXT NOT NULL UNIQUE,
+        title TEXT NOT NULL,
+        author TEXT NOT NULL DEFAULT '',
+        description TEXT NOT NULL DEFAULT '',
+        artwork_url TEXT NOT NULL DEFAULT '',
+        website_url TEXT NOT NULL DEFAULT '',
+        language TEXT NOT NULL DEFAULT 'en',
+        categories_json TEXT NOT NULL DEFAULT '[]',
+        explicit INTEGER NOT NULL DEFAULT 0,
+        etag TEXT NOT NULL DEFAULT '',
+        last_modified TEXT NOT NULL DEFAULT '',
+        last_fetched_at TEXT,
+        followed INTEGER NOT NULL DEFAULT 0,
+        followed_at TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS podcast_episodes (
+        id TEXT PRIMARY KEY,
+        show_id TEXT NOT NULL,
+        guid TEXT NOT NULL,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        published_at TEXT NOT NULL,
+        published_ms INTEGER NOT NULL DEFAULT 0,
+        duration_sec INTEGER NOT NULL DEFAULT 0,
+        audio_url TEXT NOT NULL,
+        mime_type TEXT NOT NULL DEFAULT 'audio/mpeg',
+        file_size_bytes INTEGER NOT NULL DEFAULT 0,
+        artwork_url TEXT NOT NULL DEFAULT '',
+        episode_number INTEGER,
+        season_number INTEGER,
+        explicit INTEGER NOT NULL DEFAULT 0,
+        resume_pos_sec REAL NOT NULL DEFAULT 0,
+        completed INTEGER NOT NULL DEFAULT 0,
+        last_played_at TEXT,
+        updated_at TEXT NOT NULL,
+        UNIQUE (show_id, guid),
+        FOREIGN KEY (show_id) REFERENCES podcast_shows(id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_podcast_episodes_show_pub ON podcast_episodes(show_id, published_ms DESC);
+      CREATE INDEX IF NOT EXISTS idx_podcast_episodes_resume ON podcast_episodes(completed, resume_pos_sec DESC);
+
+      CREATE TABLE IF NOT EXISTS podcast_downloads (
+        episode_id TEXT PRIMARY KEY,
+        status TEXT NOT NULL DEFAULT 'queued',
+        progress_pct REAL NOT NULL DEFAULT 0,
+        file_path TEXT NOT NULL DEFAULT '',
+        file_size_bytes INTEGER NOT NULL DEFAULT 0,
+        error TEXT,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (episode_id) REFERENCES podcast_episodes(id) ON DELETE CASCADE
+      );
+    `);
+
+    db.prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)').run(
+      8,
+      new Date().toISOString()
+    );
+  }
+
+  if (!applied.has(9)) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS lyrics_cache (
+        cache_key TEXT PRIMARY KEY,
+        title_norm TEXT NOT NULL DEFAULT '',
+        artist_norm TEXT NOT NULL DEFAULT '',
+        isrc TEXT NOT NULL DEFAULT '',
+        video_id TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL,
+        provider TEXT NOT NULL DEFAULT '',
+        timing TEXT NOT NULL DEFAULT 'plain',
+        payload_json TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL,
+        expires_at_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_lyrics_cache_exp ON lyrics_cache(expires_at_ms);
+    `);
+
+    db.prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)').run(
+      9,
+      new Date().toISOString()
+    );
+  }
 }
 
 function seedDefaults(db: DatabaseSync) {
@@ -786,6 +938,22 @@ export function getSettings(db: DatabaseSync): AppSettings {
   if (merged.homeStyle === 'mochyy') {
     merged.homeStyle = 'editorial';
   }
+  // Providers added after a settings row was first written (e.g. LastWave) are
+  // appended instead of becoming unreachable in Settings.
+  const defaultOrder = DEFAULT_SETTINGS.lyricsProviderOrder || [];
+  const storedOrder = Array.isArray(merged.lyricsProviderOrder)
+    ? (merged.lyricsProviderOrder as string[])
+    : [];
+  merged.lyricsProviderOrder = [
+    ...storedOrder,
+    ...defaultOrder.filter((p) => !storedOrder.includes(p)),
+  ];
+  merged.lyricsEnabledProviders = {
+    ...(DEFAULT_SETTINGS.lyricsEnabledProviders || {}),
+    ...((merged.lyricsEnabledProviders as Record<string, boolean>) || {}),
+  };
+  // Safe migration: never auto-skip tracks on playback failure
+  merged.dontSkipOnFailure = true;
   return merged as unknown as AppSettings;
 }
 
@@ -1029,13 +1197,48 @@ export function getListeningStats(db: DatabaseSync): ListeningStats {
     )
     .all() as Array<Record<string, unknown>>;
 
+  // Full 7-day local-date aggregation across all recorded listening events (never capped at LIMIT 40)
+  const dailyMap = new Map<string, { listenedSec: number; plays: number }>();
+  const nowDate = new Date();
+  for (let i = 6; i >= 0; i--) {
+    const d = new Date(nowDate);
+    d.setDate(nowDate.getDate() - i);
+    const localKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    dailyMap.set(localKey, { listenedSec: 0, plays: 0 });
+  }
+  const sevenDaysAgoIso = new Date(nowDate.getTime() - 8 * 24 * 60 * 60 * 1000).toISOString();
+  const weekRows = db
+    .prepare('SELECT played_at, listened_sec FROM listening_history WHERE played_at >= ?')
+    .all(sevenDaysAgoIso) as Array<{ played_at: string; listened_sec: number }>;
+  for (const r of weekRows) {
+    const dt = new Date(r.played_at);
+    if (Number.isNaN(dt.getTime())) continue;
+    const localKey = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+    const bucket = dailyMap.get(localKey);
+    if (bucket) {
+      bucket.listenedSec += Number(r.listened_sec || 0);
+      bucket.plays += 1;
+    }
+  }
+  const dailyActivity = Array.from(dailyMap.entries()).map(([date, val]) => ({
+    date,
+    listenedSec: val.listenedSec,
+    plays: val.plays,
+  }));
+
   const recentRows = db
     .prepare(
-      `SELECT h.id, h.track_id, h.played_at, h.listened_sec, h.completed, t.title, t.artist, t.album, t.artwork_url
+      `SELECT h.id, h.track_id, h.played_at, h.listened_sec, h.expected_duration_sec, h.completed,
+              h.status, h.estimated, h.session_id,
+              COALESCE(NULLIF(h.title_snapshot, ''), t.title, 'Unknown Track') AS title,
+              COALESCE(NULLIF(h.artist_snapshot, ''), t.artist, 'Unknown Artist') AS artist,
+              COALESCE(NULLIF(h.album_snapshot, ''), t.album, 'Single') AS album,
+              COALESCE(NULLIF(h.genre_snapshot, ''), t.genre, 'Uncategorized') AS genre,
+              COALESCE(t.artwork_url, '') AS artwork_url
        FROM listening_history h
-       JOIN tracks t ON t.id = h.track_id
-       ORDER BY h.played_at DESC
-       LIMIT 40`
+       LEFT JOIN tracks t ON t.id = h.track_id
+       ORDER BY h.played_at DESC, h.id DESC
+       LIMIT 60`
     )
     .all() as Array<Record<string, unknown>>;
 
@@ -1056,6 +1259,7 @@ export function getListeningStats(db: DatabaseSync): ListeningStats {
       plays: Number(r.plays || 0),
       listenedSec: Number(r.listened_sec || 0),
     })),
+    dailyActivity,
     recentEvents: recentRows.map(
       (r): ListeningEvent => ({
         id: Number(r.id),
@@ -1063,13 +1267,470 @@ export function getListeningStats(db: DatabaseSync): ListeningStats {
         title: String(r.title),
         artist: String(r.artist),
         album: String(r.album),
+        genre: String(r.genre || ''),
         artworkUrl: String(r.artwork_url || ''),
         playedAt: String(r.played_at),
         listenedSec: Number(r.listened_sec || 0),
+        durationSec: Number(r.expected_duration_sec || 0),
         completed: Boolean(r.completed),
+        status: (r.status as ListeningEvent['status']) || (r.completed ? 'completed' : 'started'),
+        estimated: Boolean(r.estimated),
+        sessionId: String(r.session_id || ''),
       })
     ),
   };
+}
+
+export function getStatsPlayLog(db: DatabaseSync): PlayLogPayload {
+  const rows = db
+    .prepare(
+      `SELECT h.track_id, h.played_at, h.listened_sec, h.expected_duration_sec,
+              h.completed, h.status, h.estimated, h.session_id,
+              COALESCE(NULLIF(h.title_snapshot, ''), t.title, 'Unknown Track') AS title,
+              COALESCE(NULLIF(h.artist_snapshot, ''), t.artist, 'Unknown Artist') AS artist,
+              COALESCE(NULLIF(h.album_snapshot, ''), t.album, 'Single') AS album,
+              COALESCE(NULLIF(h.genre_snapshot, ''), t.genre, 'Uncategorized') AS genre,
+              COALESCE(t.artwork_url, '') AS artwork_url,
+              COALESCE(t.duration_sec, 0) AS track_dur
+       FROM listening_history h
+       LEFT JOIN tracks t ON t.id = h.track_id
+       ORDER BY h.played_at ASC, h.id ASC`
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  const tracks: PlayLogTrackMeta[] = [];
+  const trackIdxMap = new Map<string, number>();
+  const trackIdx: number[] = [];
+  const atSec: number[] = [];
+  const listenedSec: number[] = [];
+  const durationSec: number[] = [];
+  const status: ListeningEventStatus[] = [];
+  const estimated: boolean[] = [];
+  const sessionId: string[] = [];
+
+  for (const r of rows) {
+    const ms = Date.parse(String(r.played_at || ''));
+    if (!Number.isFinite(ms)) continue;
+    const tid = String(r.track_id || '');
+    if (!tid) continue;
+
+    let ti = trackIdxMap.get(tid);
+    const dur = Number(r.expected_duration_sec || r.track_dur || 0);
+    if (ti === undefined) {
+      ti = tracks.length;
+      trackIdxMap.set(tid, ti);
+      tracks.push({
+        id: tid,
+        title: String(r.title || 'Unknown Track'),
+        artist: String(r.artist || 'Unknown Artist'),
+        album: String(r.album || 'Single'),
+        genre: String(r.genre || 'Uncategorized'),
+        artworkUrl: String(r.artwork_url || ''),
+        durationSec: dur,
+      });
+    } else if (!tracks[ti].artworkUrl && r.artwork_url) {
+      tracks[ti].artworkUrl = String(r.artwork_url);
+    }
+
+    const rawStatus = String(r.status || (r.completed ? 'completed' : 'started'));
+    const normStatus: ListeningEventStatus =
+      rawStatus === 'completed' || rawStatus === 'meaningful' || rawStatus === 'skipped' || rawStatus === 'started'
+        ? rawStatus
+        : 'started';
+
+    trackIdx.push(ti);
+    atSec.push(Math.floor(ms / 1000));
+    listenedSec.push(Math.max(0, Number(r.listened_sec || 0)));
+    durationSec.push(dur);
+    status.push(normStatus);
+    estimated.push(Boolean(r.estimated));
+    sessionId.push(String(r.session_id || ''));
+  }
+
+  return {
+    tracks,
+    trackIdx,
+    atSec,
+    listenedSec,
+    durationSec,
+    status,
+    estimated,
+    sessionId,
+  };
+}
+
+// --- Podcasts Repository ---
+
+export function stablePodcastShowId(feedUrl: string): string {
+  const hash = crypto.createHash('sha1').update(feedUrl.trim().toLowerCase()).digest('hex').slice(0, 16);
+  return `podshow_${hash}`;
+}
+
+export function stablePodcastEpisodeId(showId: string, guid: string): string {
+  const hash = crypto
+    .createHash('sha1')
+    .update(`${showId}::${guid.trim()}`)
+    .digest('hex')
+    .slice(0, 18);
+  return `podep_${hash}`;
+}
+
+function mapPodcastShowRow(r: Record<string, unknown>): PodcastShow {
+  return {
+    id: String(r.id),
+    feedUrl: String(r.feed_url),
+    title: String(r.title),
+    author: String(r.author || ''),
+    description: String(r.description || ''),
+    artworkUrl: String(r.artwork_url || ''),
+    websiteUrl: String(r.website_url || ''),
+    language: String(r.language || 'en'),
+    categories: JSON.parse(String(r.categories_json || '[]')),
+    explicit: Boolean(r.explicit),
+    etag: String(r.etag || ''),
+    lastModified: String(r.last_modified || ''),
+    lastFetchedAt: r.last_fetched_at ? String(r.last_fetched_at) : null,
+    followed: Boolean(r.followed),
+    followedAt: r.followed_at ? String(r.followed_at) : null,
+    episodeCount: Number(r.episode_count || 0),
+    downloadedCount: Number(r.downloaded_count || 0),
+    inProgressCount: Number(r.in_progress_count || 0),
+  };
+}
+
+function mapPodcastEpisodeRow(r: Record<string, unknown>): PodcastEpisode {
+  const id = String(r.id);
+  const dlStatus = String(r.download_status || 'none') as PodcastEpisode['downloadStatus'];
+  const filePath = String(r.download_file_path || '');
+  const downloaded = dlStatus === 'completed' && Boolean(filePath) && fs.existsSync(filePath);
+  return {
+    id,
+    showId: String(r.show_id),
+    showTitle: String(r.show_title || ''),
+    showAuthor: String(r.show_author || ''),
+    showArtworkUrl: String(r.show_artwork_url || ''),
+    guid: String(r.guid),
+    title: String(r.title),
+    description: String(r.description || ''),
+    publishedAt: String(r.published_at),
+    publishedMs: Number(r.published_ms || 0),
+    durationSec: Number(r.duration_sec || 0),
+    audioUrl: String(r.audio_url),
+    localAudioUrl: downloaded
+      ? `/api/podcasts/episodes/${encodeURIComponent(id)}/local-audio`
+      : `/api/podcasts/episodes/${encodeURIComponent(id)}/stream`,
+    mimeType: String(r.mime_type || 'audio/mpeg'),
+    fileSizeBytes: Number(r.file_size_bytes || 0),
+    artworkUrl: String(r.artwork_url || r.show_artwork_url || ''),
+    episodeNumber: r.episode_number !== null && r.episode_number !== undefined ? Number(r.episode_number) : null,
+    seasonNumber: r.season_number !== null && r.season_number !== undefined ? Number(r.season_number) : null,
+    explicit: Boolean(r.explicit),
+    resumePosSec: Number(r.resume_pos_sec || 0),
+    completed: Boolean(r.completed),
+    downloaded,
+    downloadStatus: downloaded ? 'completed' : dlStatus === 'completed' ? 'none' : dlStatus,
+    downloadProgressPct: Number(r.download_progress_pct || 0),
+    downloadError: r.download_error ? String(r.download_error) : null,
+    localFilePath: filePath,
+  };
+}
+
+export function upsertPodcastShowAndEpisodes(
+  db: DatabaseSync,
+  feed: ParsedPodcastFeed,
+  opts?: { followed?: boolean; etag?: string; lastModified?: string }
+): { showId: string; newEpisodesCount: number } {
+  const showId = stablePodcastShowId(feed.feedUrl);
+  const now = new Date().toISOString();
+  const existingShow = db.prepare('SELECT id, followed, followed_at FROM podcast_shows WHERE id = ? OR feed_url = ?').get(
+    showId,
+    feed.feedUrl
+  ) as { id: string; followed: number; followed_at: string | null } | undefined;
+
+  const targetShowId = existingShow?.id || showId;
+  const followed = opts?.followed !== undefined ? (opts.followed ? 1 : 0) : (existingShow?.followed ?? 0);
+  const followedAt = followed ? (existingShow?.followed_at || now) : null;
+
+  let newEpisodesCount = 0;
+  db.exec('BEGIN;');
+  try {
+    db.prepare(
+      `INSERT INTO podcast_shows
+        (id, feed_url, title, author, description, artwork_url, website_url, language, categories_json,
+         explicit, etag, last_modified, last_fetched_at, followed, followed_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         title = excluded.title,
+         author = excluded.author,
+         description = excluded.description,
+         artwork_url = CASE WHEN excluded.artwork_url != '' THEN excluded.artwork_url ELSE podcast_shows.artwork_url END,
+         website_url = excluded.website_url,
+         language = excluded.language,
+         categories_json = excluded.categories_json,
+         explicit = excluded.explicit,
+         etag = COALESCE(NULLIF(excluded.etag, ''), podcast_shows.etag),
+         last_modified = COALESCE(NULLIF(excluded.last_modified, ''), podcast_shows.last_modified),
+         last_fetched_at = excluded.last_fetched_at,
+         followed = CASE WHEN ? IS NOT NULL THEN excluded.followed ELSE podcast_shows.followed END,
+         followed_at = COALESCE(podcast_shows.followed_at, excluded.followed_at)`
+    ).run(
+      targetShowId,
+      feed.feedUrl,
+      feed.title,
+      feed.author,
+      feed.descriptionText,
+      feed.artworkUrl,
+      feed.websiteUrl,
+      feed.language,
+      JSON.stringify(feed.categories || []),
+      feed.explicit ? 1 : 0,
+      opts?.etag || '',
+      opts?.lastModified || '',
+      now,
+      followed,
+      followedAt,
+      now,
+      opts?.followed !== undefined ? 1 : null
+    );
+
+    const checkExistStmt = db.prepare('SELECT id FROM podcast_episodes WHERE show_id = ? AND guid = ?');
+    const upsertEpStmt = db.prepare(
+      `INSERT INTO podcast_episodes
+        (id, show_id, guid, title, description, published_at, published_ms, duration_sec, audio_url,
+         mime_type, file_size_bytes, artwork_url, episode_number, season_number, explicit,
+         resume_pos_sec, completed, last_played_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, NULL, ?)
+       ON CONFLICT(show_id, guid) DO UPDATE SET
+         title = excluded.title,
+         description = excluded.description,
+         published_at = excluded.published_at,
+         published_ms = excluded.published_ms,
+         duration_sec = CASE WHEN excluded.duration_sec > 0 THEN excluded.duration_sec ELSE podcast_episodes.duration_sec END,
+         audio_url = excluded.audio_url,
+         mime_type = excluded.mime_type,
+         file_size_bytes = excluded.file_size_bytes,
+         artwork_url = CASE WHEN excluded.artwork_url != '' THEN excluded.artwork_url ELSE podcast_episodes.artwork_url END,
+         episode_number = COALESCE(excluded.episode_number, podcast_episodes.episode_number),
+         season_number = COALESCE(excluded.season_number, podcast_episodes.season_number),
+         explicit = excluded.explicit,
+         updated_at = excluded.updated_at`
+    );
+
+    for (const ep of feed.episodes) {
+      const pre = checkExistStmt.get(targetShowId, ep.guid);
+      if (!pre) newEpisodesCount += 1;
+      const epId = stablePodcastEpisodeId(targetShowId, ep.guid);
+      upsertEpStmt.run(
+        epId,
+        targetShowId,
+        ep.guid,
+        ep.title,
+        ep.descriptionText,
+        ep.publishedAtIso,
+        ep.publishedAtMs,
+        ep.durationSec,
+        ep.audioUrl,
+        ep.mimeType,
+        ep.fileSizeBytes,
+        ep.artworkUrl,
+        ep.episodeNumber,
+        ep.seasonNumber,
+        ep.explicit ? 1 : 0,
+        now
+      );
+    }
+
+    db.exec('COMMIT;');
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
+  }
+
+  return { showId: targetShowId, newEpisodesCount };
+}
+
+export function setPodcastShowFollow(db: DatabaseSync, showId: string, followed: boolean): PodcastShow | null {
+  const now = new Date().toISOString();
+  db.prepare(
+    `UPDATE podcast_shows
+     SET followed = ?, followed_at = CASE WHEN ? = 1 THEN COALESCE(followed_at, ?) ELSE NULL END
+     WHERE id = ?`
+  ).run(followed ? 1 : 0, followed ? 1 : 0, now, showId);
+  return getPodcastShowById(db, showId);
+}
+
+const PODCAST_SHOW_SELECT = `
+  SELECT s.*,
+    (SELECT COUNT(*) FROM podcast_episodes e WHERE e.show_id = s.id) AS episode_count,
+    (SELECT COUNT(*) FROM podcast_episodes e JOIN podcast_downloads d ON d.episode_id = e.id WHERE e.show_id = s.id AND d.status = 'completed') AS downloaded_count,
+    (SELECT COUNT(*) FROM podcast_episodes e WHERE e.show_id = s.id AND e.resume_pos_sec > 8 AND e.completed = 0) AS in_progress_count
+  FROM podcast_shows s
+`;
+
+export function getPodcastShowById(db: DatabaseSync, showId: string): PodcastShow | null {
+  const row = db.prepare(`${PODCAST_SHOW_SELECT} WHERE s.id = ?`).get(showId) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? mapPodcastShowRow(row) : null;
+}
+
+export function getPodcastShowByFeedUrl(db: DatabaseSync, feedUrl: string): PodcastShow | null {
+  const row = db.prepare(`${PODCAST_SHOW_SELECT} WHERE s.feed_url = ?`).get(feedUrl) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? mapPodcastShowRow(row) : null;
+}
+
+export function getPodcastShows(db: DatabaseSync, followedOnly = false): PodcastShow[] {
+  const where = followedOnly ? 'WHERE s.followed = 1' : '';
+  const rows = db
+    .prepare(`${PODCAST_SHOW_SELECT} ${where} ORDER BY s.followed DESC, COALESCE(s.followed_at, s.created_at) DESC`)
+    .all() as Array<Record<string, unknown>>;
+  return rows.map(mapPodcastShowRow);
+}
+
+const PODCAST_EPISODE_SELECT = `
+  SELECT e.*,
+         s.title AS show_title, s.author AS show_author, s.artwork_url AS show_artwork_url,
+         COALESCE(d.status, 'none') AS download_status,
+         COALESCE(d.progress_pct, 0) AS download_progress_pct,
+         COALESCE(d.file_path, '') AS download_file_path,
+         d.error AS download_error
+  FROM podcast_episodes e
+  JOIN podcast_shows s ON s.id = e.show_id
+  LEFT JOIN podcast_downloads d ON d.episode_id = e.id
+`;
+
+export function getPodcastEpisodeById(db: DatabaseSync, episodeId: string): PodcastEpisode | null {
+  const row = db.prepare(`${PODCAST_EPISODE_SELECT} WHERE e.id = ?`).get(episodeId) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? mapPodcastEpisodeRow(row) : null;
+}
+
+export function getPodcastShowDetail(
+  db: DatabaseSync,
+  showId: string,
+  limit = 40,
+  offset = 0
+): { show: PodcastShow | null; episodes: PodcastEpisode[]; totalEpisodes: number; hasMore: boolean } {
+  const show = getPodcastShowById(db, showId);
+  if (!show) return { show: null, episodes: [], totalEpisodes: 0, hasMore: false };
+  const rows = db
+    .prepare(`${PODCAST_EPISODE_SELECT} WHERE e.show_id = ? ORDER BY e.published_ms DESC, e.id DESC LIMIT ? OFFSET ?`)
+    .all(showId, limit, offset) as Array<Record<string, unknown>>;
+  const episodes = rows.map(mapPodcastEpisodeRow);
+  return {
+    show,
+    episodes,
+    totalEpisodes: show.episodeCount,
+    hasMore: offset + episodes.length < show.episodeCount,
+  };
+}
+
+export function getFollowedLatestEpisodes(
+  db: DatabaseSync,
+  limit = 40,
+  offset = 0
+): { episodes: PodcastEpisode[]; total: number; hasMore: boolean } {
+  const countRow = db
+    .prepare(
+      `SELECT COUNT(*) AS c FROM podcast_episodes e JOIN podcast_shows s ON s.id = e.show_id WHERE s.followed = 1`
+    )
+    .get() as { c: number };
+  const total = Number(countRow?.c || 0);
+  const rows = db
+    .prepare(
+      `${PODCAST_EPISODE_SELECT} WHERE s.followed = 1 ORDER BY e.published_ms DESC LIMIT ? OFFSET ?`
+    )
+    .all(limit, offset) as Array<Record<string, unknown>>;
+  const episodes = rows.map(mapPodcastEpisodeRow);
+  return { episodes, total, hasMore: offset + episodes.length < total };
+}
+
+export function getContinueListeningEpisodes(db: DatabaseSync, limit = 12): PodcastEpisode[] {
+  const rows = db
+    .prepare(
+      `${PODCAST_EPISODE_SELECT}
+       WHERE e.resume_pos_sec > 8 AND e.completed = 0
+       ORDER BY COALESCE(e.last_played_at, e.updated_at) DESC
+       LIMIT ?`
+    )
+    .all(limit) as Array<Record<string, unknown>>;
+  return rows.map(mapPodcastEpisodeRow);
+}
+
+export function getDownloadedPodcastEpisodes(db: DatabaseSync): PodcastEpisode[] {
+  const rows = db
+    .prepare(
+      `${PODCAST_EPISODE_SELECT}
+       WHERE d.status IN ('queued', 'downloading', 'completed', 'failed')
+       ORDER BY d.updated_at DESC`
+    )
+    .all() as Array<Record<string, unknown>>;
+  return rows.map(mapPodcastEpisodeRow);
+}
+
+export function savePodcastEpisodeProgress(
+  db: DatabaseSync,
+  episodeId: string,
+  resumePosSec: number,
+  completed?: boolean
+): PodcastEpisode | null {
+  const now = new Date().toISOString();
+  const existing = db
+    .prepare('SELECT duration_sec, completed FROM podcast_episodes WHERE id = ?')
+    .get(episodeId) as { duration_sec: number; completed: number } | undefined;
+  if (!existing) return null;
+
+  const cleanPos = Math.max(0, Number.isFinite(resumePosSec) ? resumePosSec : 0);
+  const autoComplete =
+    existing.duration_sec > 30 && cleanPos >= existing.duration_sec - Math.min(20, existing.duration_sec * 0.04);
+  const nextCompleted = completed === true ? 1 : completed === false ? 0 : autoComplete ? 1 : existing.completed;
+
+  db.prepare(
+    `UPDATE podcast_episodes
+     SET resume_pos_sec = ?, completed = ?, last_played_at = ?, updated_at = ?
+     WHERE id = ?`
+  ).run(nextCompleted && completed ? 0 : cleanPos, nextCompleted, now, now, episodeId);
+  return getPodcastEpisodeById(db, episodeId);
+}
+
+export function setPodcastDownloadState(
+  db: DatabaseSync,
+  episodeId: string,
+  state: {
+    status: 'none' | 'queued' | 'downloading' | 'completed' | 'failed';
+    progressPct?: number;
+    filePath?: string;
+    fileSizeBytes?: number;
+    error?: string | null;
+  }
+): void {
+  const now = new Date().toISOString();
+  if (state.status === 'none') {
+    db.prepare('DELETE FROM podcast_downloads WHERE episode_id = ?').run(episodeId);
+    return;
+  }
+  db.prepare(
+    `INSERT INTO podcast_downloads (episode_id, status, progress_pct, file_path, file_size_bytes, error, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(episode_id) DO UPDATE SET
+       status = excluded.status,
+       progress_pct = excluded.progress_pct,
+       file_path = CASE WHEN excluded.file_path != '' THEN excluded.file_path ELSE podcast_downloads.file_path END,
+       file_size_bytes = CASE WHEN excluded.file_size_bytes > 0 THEN excluded.file_size_bytes ELSE podcast_downloads.file_size_bytes END,
+       error = excluded.error,
+       updated_at = excluded.updated_at`
+  ).run(
+    episodeId,
+    state.status,
+    Math.max(0, Math.min(100, Number(state.progressPct || 0))),
+    state.filePath || '',
+    Number(state.fileSizeBytes || 0),
+    state.error || null,
+    now
+  );
 }
 
 export function generateId(prefix: string): string {
@@ -1261,7 +1922,7 @@ export function importPlaylistItemsTransactional(
       (id, title, artist, album, genre, year, duration_sec, file_path, format, sample_rate, bitrate, file_size,
        artwork_url, accent_color, liked, play_count, added_at, last_played_at, lyrics_raw, lyrics_provider,
        lyrics_offset_ms, source_type, missing, stream_url, external_id, provider_id, isrc)
-     VALUES (?, ?, ?, ?, 'Music', NULL, ?, ?, '320 kbps', 44100, 320000, 0, ?, '#e4e4e7', 0, 0, ?, NULL, '', 'Synced', 0, 'online', 0, '', ?, ?, ?)`
+     VALUES (?, ?, ?, ?, 'Music', NULL, ?, ?, 'Online Stream', 0, 0, 0, ?, '#e4e4e7', 0, 0, ?, NULL, '', 'Synced', 0, 'online', 0, '', ?, ?, ?)`
   );
 
   db.exec('BEGIN IMMEDIATE;');
@@ -1394,4 +2055,118 @@ export function importPlaylistItemsTransactional(
     failedCount,
     needsArtworkIds,
   };
+}
+
+export interface PersistentLyricsCacheRow {
+  cacheKey: string;
+  status: 'hit' | 'not-found';
+  provider: string;
+  timing: string;
+  payloadJson: string;
+  updatedAt: string;
+  expiresAtMs: number;
+}
+
+export function getPersistentLyricsCache(
+  db: DatabaseSync,
+  cacheKey: string,
+  nowMs = Date.now()
+): PersistentLyricsCacheRow | null {
+  try {
+    const row = db
+      .prepare(
+        `SELECT cache_key, status, provider, timing, payload_json, updated_at, expires_at_ms
+         FROM lyrics_cache
+         WHERE cache_key = ? AND expires_at_ms > ?
+         LIMIT 1`
+      )
+      .get(cacheKey, nowMs) as
+      | {
+          cache_key: string;
+          status: string;
+          provider: string;
+          timing: string;
+          payload_json: string;
+          updated_at: string;
+          expires_at_ms: number;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      cacheKey: row.cache_key,
+      status: row.status === 'not-found' ? 'not-found' : 'hit',
+      provider: row.provider,
+      timing: row.timing,
+      payloadJson: row.payload_json,
+      updatedAt: row.updated_at,
+      expiresAtMs: Number(row.expires_at_ms),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function upsertPersistentLyricsCache(
+  db: DatabaseSync,
+  params: {
+    cacheKey: string;
+    titleNorm: string;
+    artistNorm: string;
+    isrc?: string;
+    videoId?: string;
+    status: 'hit' | 'not-found';
+    provider?: string;
+    timing?: string;
+    payloadJson: string;
+    ttlMs: number;
+    nowMs?: number;
+  }
+): void {
+  const nowMs = params.nowMs ?? Date.now();
+  const updatedAt = new Date(nowMs).toISOString();
+  const expiresAtMs = nowMs + Math.max(60_000, params.ttlMs);
+  db.prepare(
+    `INSERT INTO lyrics_cache (
+       cache_key, title_norm, artist_norm, isrc, video_id, status, provider, timing, payload_json, updated_at, expires_at_ms
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(cache_key) DO UPDATE SET
+       status = excluded.status,
+       provider = excluded.provider,
+       timing = excluded.timing,
+       payload_json = excluded.payload_json,
+       updated_at = excluded.updated_at,
+       expires_at_ms = excluded.expires_at_ms`
+  ).run(
+    params.cacheKey,
+    params.titleNorm,
+    params.artistNorm,
+    params.isrc || '',
+    params.videoId || '',
+    params.status,
+    params.provider || '',
+    params.timing || 'plain',
+    params.payloadJson,
+    updatedAt,
+    expiresAtMs
+  );
+
+  // Bounded table pruning: remove expired rows and trim older entries above 2,500
+  db.prepare('DELETE FROM lyrics_cache WHERE expires_at_ms <= ?').run(nowMs);
+  const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM lyrics_cache').get() as { cnt: number };
+  if (Number(countRow?.cnt || 0) > 2500) {
+    db.prepare(
+      `DELETE FROM lyrics_cache WHERE cache_key IN (
+         SELECT cache_key FROM lyrics_cache ORDER BY updated_at ASC LIMIT 300
+       )`
+    ).run();
+  }
+}
+
+export function deletePersistentLyricsCacheKey(db: DatabaseSync, cacheKey: string): void {
+  db.prepare('DELETE FROM lyrics_cache WHERE cache_key = ?').run(cacheKey);
+}
+
+export function clearPersistentLyricsCache(db: DatabaseSync): number {
+  const res = db.prepare('DELETE FROM lyrics_cache').run();
+  return Number(res.changes || 0);
 }

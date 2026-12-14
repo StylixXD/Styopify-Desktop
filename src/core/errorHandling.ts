@@ -1,7 +1,11 @@
+import { parseRetryAfterMs } from './streamIntegrity';
+
 export type StyopifyErrorCode =
   | 'SOURCE_UNAVAILABLE'
   | 'STREAM_URL_EXPIRED'
   | 'HTTP_FORBIDDEN'
+  | 'RATE_LIMITED'
+  | 'PREMATURE_EOF'
   | 'UNSUPPORTED_FORMAT'
   | 'FFMPEG_MISSING'
   | 'ENCODER_UNAVAILABLE'
@@ -134,12 +138,13 @@ export function isStreamUrlExpired(url: string, skewSec = 45, nowMs = Date.now()
  */
 export function classifyStreamOrDownloadError(
   rawMessage: string,
-  options?: { httpStatus?: number; streamUrl?: string }
+  options?: { httpStatus?: number; streamUrl?: string; retryAfterHeader?: string | null }
 ): {
   code: StyopifyErrorCode;
   userMessage: string;
   retryable: boolean;
   shouldInvalidateUrl: boolean;
+  retryAfterMs?: number;
 } {
   const safeRaw = redactSensitiveUrl(rawMessage || '');
   const lower = safeRaw.toLowerCase();
@@ -151,6 +156,26 @@ export function classifyStreamOrDownloadError(
       userMessage: 'The media link expired before playback or download completed. Refreshing source.',
       retryable: true,
       shouldInvalidateUrl: true,
+    };
+  }
+
+  if (status === 429 || /\b429\b/.test(lower) || lower.includes('rate limit') || lower.includes('too many requests')) {
+    const retryAfterMs = parseRetryAfterMs(options?.retryAfterHeader);
+    return {
+      code: 'RATE_LIMITED',
+      userMessage: 'Upstream audio catalog requested a brief cooldown before retrying.',
+      retryable: true,
+      shouldInvalidateUrl: false,
+      retryAfterMs,
+    };
+  }
+
+  if (lower.includes('premature_eof') || lower.includes('premature eof') || lower.includes('incomplete transfer')) {
+    return {
+      code: 'PREMATURE_EOF',
+      userMessage: 'The upstream media connection closed early before sending all expected audio bytes.',
+      retryable: true,
+      shouldInvalidateUrl: false,
     };
   }
 
@@ -262,4 +287,102 @@ export function createStructuredError(
     detail: detail ? redactSensitiveUrl(detail) : undefined,
     httpStatus,
   };
+}
+
+export const DEFAULT_MEDIA_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36';
+
+/**
+ * Builds upstream HTTP request headers appropriate for the client that signed the URL.
+ * Web-client YouTube/Watch signatures expect Origin/Referer, whereas native mobile clients
+ * (IOS / ANDROID_VR / IOS_MUSIC / ANDROID_MUSIC) must not send forged browser Origin headers.
+ */
+export function buildMediaRequestHeaders(params: {
+  url: string;
+  userAgent?: string;
+  requiresOriginHeaders?: boolean;
+  rangeHeader?: string;
+}): Record<string, string> {
+  const headers: Record<string, string> = {
+    'User-Agent': params.userAgent?.trim() || DEFAULT_MEDIA_USER_AGENT,
+  };
+  const isGoogleVideo = /googlevideo\.com/i.test(params.url);
+  if (isGoogleVideo && params.requiresOriginHeaders === true) {
+    headers.Origin = 'https://www.youtube.com';
+    headers.Referer = 'https://www.youtube.com/';
+  }
+  if (params.rangeHeader && params.rangeHeader.trim()) {
+    headers.Range = params.rangeHeader.trim();
+  }
+  return headers;
+}
+
+/**
+ * Resolves HTTP redirect target URL safely against the current request URL.
+ */
+export function resolveRedirectTargetUrl(currentUrl: string, locationHeader: string | null): string | null {
+  if (!locationHeader || !locationHeader.trim()) return null;
+  try {
+    const resolved = new URL(locationHeader.trim(), currentUrl);
+    if (resolved.protocol !== 'https:' && resolved.protocol !== 'http:') return null;
+    return resolved.toString();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Bounded retry/re-resolution decision helper: prevents endless HTTP 403 retry loops
+ * and avoids re-attempting URLs that have already failed.
+ */
+export function shouldAttemptBoundedRefresh(params: {
+  refreshesUsed: number;
+  maxRefreshes?: number;
+  errorCode: StyopifyErrorCode;
+  retryable: boolean;
+  shouldInvalidateUrl: boolean;
+}): boolean {
+  const limit = Math.max(0, params.maxRefreshes ?? 1);
+  if (params.refreshesUsed >= limit) return false;
+  if (!params.retryable) return false;
+  if (params.errorCode === 'HTTP_FORBIDDEN' || params.errorCode === 'STREAM_URL_EXPIRED') {
+    return true;
+  }
+  return params.shouldInvalidateUrl;
+}
+
+export function formatRetryDelayMs(
+  attempt: number,
+  code: StyopifyErrorCode,
+  retryAfterMs?: number
+): number {
+  if (code === 'RATE_LIMITED') {
+    const base = retryAfterMs !== undefined && retryAfterMs > 0 ? retryAfterMs : 1500 * Math.max(1, attempt);
+    return Math.min(12_000, Math.max(800, base));
+  }
+  if (code === 'HTTP_FORBIDDEN' || code === 'STREAM_URL_EXPIRED') {
+    return 180;
+  }
+  if (code === 'PREMATURE_EOF') {
+    return Math.min(2000, 220 * Math.max(1, attempt));
+  }
+  return Math.min(3500, 350 * Math.pow(2, Math.max(0, attempt - 1)));
+}
+
+/**
+ * Strips internal error prefixes/tokens (e.g. HTTP_FORBIDDEN, SOURCE_UNAVAILABLE, InnerTube CLIENT)
+ * before displaying failures in normal UI lists such as Downloads.
+ */
+export function formatUserFacingError(
+  raw: string | null | undefined,
+  fallback = 'Playback or download was interrupted.'
+): string {
+  const cleaned = redactSensitiveUrl(String(raw || '').trim())
+    .replace(/^(HTTP_FORBIDDEN|SOURCE_UNAVAILABLE|STREAM_URL_EXPIRED|PREMATURE_EOF|RATE_LIMITED|NETWORK_TIMEOUT|FFMPEG_MISSING|ENCODER_UNAVAILABLE|FILE_PERMISSION_DENIED|UNSUPPORTED_FORMAT|RESOLVER_FAILED)\s*:\s*/i, '')
+    .trim();
+  if (!cleaned) return fallback;
+  if (/(HTTP_FORBIDDEN|SOURCE_UNAVAILABLE|PREMATURE_EOF|InnerTube|Resolver retry|\b403\b|\b410\b|\b416\b|\b429\b)/i.test(cleaned)) {
+    return classifyStreamOrDownloadError(cleaned).userMessage.replace(/\s*\(HTTP \d+\)/i, '');
+  }
+  return cleaned;
 }

@@ -1,6 +1,6 @@
 # User Guide
 
-This guide describes the 1.2.1 interface. Some online features depend on
+This guide describes the 1.0.0 interface. Some online features depend on
 third-party services and may be unavailable.
 
 ## First launch
@@ -232,7 +232,7 @@ Open **Studio → Modules**.
 
 The module manager stores module manifests, requested permissions and enabled
 state. It audits permissions against an allowlist and rejects blocked
-capabilities. **It does not execute third-party module code in 1.2.1.** Treat
+capabilities. **It does not execute third-party module code in 1.0.0.** Treat
 module installation as metadata management, not as a plugin runtime.
 
 ## Keyboard shortcuts
