@@ -1,6 +1,6 @@
 {
   "name": "styopify",
-  "description": "Styopify — cross-platform desktop music player for local and online listening",
+  "description": "Styopify \u2014 cross-platform desktop music player for local and online listening",
   "homepage": "https://github.com/StylixXD/styopify-desktop",
   "repository": {
     "type": "git",
@@ -28,13 +28,15 @@
     "build:desktop": "npm run build && npm run build:server && npm run build:updater",
     "icons": "node scripts/generate-icons.mjs",
     "dist:linux": "npm run build:desktop && electron-builder --linux deb rpm AppImage tar.gz --publish never",
+    "dist:win": "npm run build:desktop && electron-builder --win nsis zip --publish never",
     "dist": "npm run dist:linux",
     "preview": "vite preview",
     "test": "tsx --test src/core/*.test.ts",
     "lint": "tsc --noEmit",
     "typecheck": "tsc --noEmit",
     "sbom": "npm sbom --sbom-format cyclonedx > SBOM.cdx.json",
-    "clean": "rm -rf dist dist-server release"
+    "clean": "rm -rf dist dist-server release",
+    "dist:all": "npm run build:desktop && electron-builder --linux deb rpm AppImage tar.gz --win nsis zip --publish never"
   },
   "dependencies": {
     "@fontsource-variable/outfit": "^5.3.1",

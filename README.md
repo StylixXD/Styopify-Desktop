@@ -5,7 +5,7 @@
   <p>A local-first, open-source desktop music player with studio-grade DSP, word-synced lyrics, and a fast, keyboard-friendly interface.</p>
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-4f7cff.svg" alt="GPL-3.0-or-later" /></a>
-    <img src="https://img.shields.io/badge/platform-Linux%20x64-1f2430.svg" alt="Linux x64" />
+    <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20x64-1f2430.svg" alt="Linux and Windows x64" />
     <img src="https://img.shields.io/badge/electron-45-47848F.svg" alt="Electron 45" />
     <img src="https://img.shields.io/badge/node-%3E%3D22.5-339933.svg" alt="Node.js >= 22.5" />
     <img src="https://img.shields.io/badge/tests-164%20passing-2ea043.svg" alt="164 tests passing" />
@@ -59,7 +59,7 @@ Styopify treats your local files and the online catalog as one continuous listen
 
 ## Installation
 
-Prebuilt Linux packages are published on the [Releases page](https://github.com/StylixXD/Styopify-Desktop/releases):
+Prebuilt Linux and Windows packages are published on the [Releases page](https://github.com/StylixXD/Styopify-Desktop/releases):
 
 | Package | Install |
 | --- | --- |
@@ -67,8 +67,10 @@ Prebuilt Linux packages are published on the [Releases page](https://github.com/
 | `.rpm` | `sudo dnf install ./Styopify-1.0.0-linux-x64.rpm` |
 | `.AppImage` | `chmod +x Styopify-1.0.0-linux-x64.AppImage && ./Styopify-1.0.0-linux-x64.AppImage` |
 | `.tar.gz` | `tar -xzf Styopify-1.0.0-linux-x64.tar.gz && ./Styopify-1.0.0-linux-x64/styopify` |
+| Windows installer | Run `Styopify-1.0.0-win-x64-setup.exe` |
+| Windows portable | Extract `Styopify-1.0.0-win-x64.zip` and run `Styopify.exe` |
 
-AppImage builds update in-app. `.deb`, `.rpm`, and `.tar.gz` installs notify you when a new release is available and link to the download.
+AppImage builds update in-app. `.deb`, `.rpm`, `.tar.gz`, and Windows installs notify you when a new release is available and link to the download.
 
 See [docs/INSTALLATION.md](docs/INSTALLATION.md) for package-specific instructions and checksum verification.
 
@@ -97,6 +99,7 @@ npm test              # Core unit and integration tests
 npm run lint          # Strict TypeScript check (tsc --noEmit)
 npm run build:desktop # Build React frontend (dist/) + server bundle (dist-server/server.mjs)
 npm run dist:linux    # Build Linux packages into release/
+npm run dist:win      # Build Windows installer and portable ZIP into release/
 ```
 
 Packaging configuration lives in [electron-builder.yml](electron-builder.yml). Generated icons are committed under `build/`; run `npm run icons` (requires `ffmpeg`) if you change `assets/logo/styopify-logo.png`.

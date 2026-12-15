@@ -96,4 +96,22 @@ rpm:
     - libuuid
 appImage:
   artifactName: Styopify-${version}-linux-x64.${ext}
-
+win:
+  icon: build/icon.ico
+  signAndEditExecutable: false
+  artifactName: Styopify-${version}-win-${arch}.${ext}
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: zip
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Styopify
+  artifactName: Styopify-${version}-win-${arch}-setup.${ext}

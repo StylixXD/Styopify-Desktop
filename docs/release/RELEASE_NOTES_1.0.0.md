@@ -4,7 +4,7 @@
 
 Styopify is a local-first desktop music player that brings your own library and the online catalog together — with studio-grade DSP, word-synced lyrics, and a fast, keyboard-friendly interface.
 
-This is the first public release, packaged for **Linux x64**.
+This is the first public release, packaged for **Linux x64** and **Windows x64**.
 
 ## Highlights
 
@@ -37,6 +37,8 @@ Search YouTube Music (InnerTube), JioSaavn, and Monochrome catalogs, stream thro
 | `Styopify-1.0.0-linux-x64.deb` | Debian, Ubuntu, Mint, Pop!_OS | Notify + download link |
 | `Styopify-1.0.0-linux-x64.rpm` | Fedora, RHEL, openSUSE | Notify + download link |
 | `Styopify-1.0.0-linux-x64.tar.gz` | Portable / manual install | Notify + download link |
+| `Styopify-1.0.0-win-x64-setup.exe` | Windows 10/11 x64 installer | Notify + download link |
+| `Styopify-1.0.0-win-x64.zip` | Portable Windows build | Notify + download link |
 
 Verify downloads against `SHA256SUMS.txt`. A CycloneDX SBOM (`SBOM.cdx.json`) is included with the release assets.
 
@@ -45,11 +47,11 @@ Verify downloads against `SHA256SUMS.txt`. A CycloneDX SBOM (`SBOM.cdx.json`) is
 - `164 / 164` core tests pass.
 - `tsc --noEmit` passes with zero errors under `strictNullChecks`.
 - Vite and esbuild production bundles build cleanly.
-- Linux packages are built from the same verified bundle.
+- Linux and Windows packages are built from the same verified bundle.
 
 ## Notes
 
-- Packages are not code-signed yet. Verify `SHA256SUMS.txt` before installing.
+- Packages are not code-signed yet. Verify `SHA256SUMS.txt` before installing. Windows may show a SmartScreen warning until signing is added.
 - Online features depend on third-party providers and your network; availability can vary.
 - Styopify does not host, sell, or license music. You are responsible for complying with the terms of service of any provider you use.
 

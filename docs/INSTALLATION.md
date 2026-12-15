@@ -1,8 +1,14 @@
 # Installation
 
+## Windows (x64)
+
+Download `Styopify-1.0.0-win-x64-setup.exe` from the [GitHub Releases page](https://github.com/StylixXD/Styopify-Desktop/releases) and run it. The installer lets you choose the install directory and creates Start Menu and desktop shortcuts.
+
+For a portable install, extract `Styopify-1.0.0-win-x64.zip` and run `Styopify.exe`. The Windows build is not code-signed yet, so SmartScreen may ask you to confirm the publisher before the first launch.
+
 ## Linux (x64)
 
-Release artifacts are published on the [GitHub Releases page](https://github.com/StylixXD/Styopify-Desktop/releases). Four package formats are provided.
+Release artifacts are published on the [GitHub Releases page](https://github.com/StylixXD/Styopify-Desktop/releases). Four Linux package formats are provided.
 
 ### Debian / Ubuntu (`.deb`)
 
@@ -114,7 +120,8 @@ resolving automatically the first time a track plays.
 
 The packaged app stores data in Electron's `userData` directory:
 
-- **Linux:** typically `~/.config/Styopify/`
+- **Linux:** typically `~/.config/styopify/`
+- **Windows:** `%APPDATA%\styopify`
 
 The exact path is shown in the app's Settings/About area. Development mode uses
 `./data` and `./library-media` unless overridden with `STYOPIFY_DATA_DIR` and
@@ -125,6 +132,7 @@ The exact path is shown in the app's Settings/About area. Development mode uses
 - **Debian/Ubuntu:** `sudo apt remove styopify`
 - **Fedora:** `sudo dnf remove styopify`
 - **AppImage/tarball:** delete the AppImage or extracted directory.
+- **Windows:** uninstall from **Settings → Apps**, or delete the extracted portable folder.
 
 Uninstalling may leave the user data directory behind. Remove it manually if you
 want to delete the database, settings, tokens, and managed library. Back up
@@ -136,6 +144,7 @@ anything you want to keep first.
 npm ci
 npm run build:desktop
 npm run dist:linux
+npm run dist:win
 ```
 
 See [DEVELOPMENT.md](DEVELOPMENT.md) for requirements and scripts.

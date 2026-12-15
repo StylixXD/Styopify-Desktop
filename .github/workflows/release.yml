@@ -92,12 +92,44 @@ jobs:
             release/*.blockmap
           retention-days: 14
 
+  build-windows:
+    name: Build Windows packages
+    needs: verify
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build Windows packages
+        run: npm run dist:win
+
+      - name: Upload Windows packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-packages
+          path: |
+            release/*-setup.exe
+            release/*.zip
+            release/latest.yml
+            release/*.blockmap
+          retention-days: 14
 
   publish:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
     needs:
       - build-linux
+      - build-windows
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -108,6 +140,12 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: linux-packages
+          path: release
+
+      - name: Download Windows packages
+        uses: actions/download-artifact@v8
+        with:
+          name: windows-packages
           path: release
 
       - name: Download SBOM
@@ -158,6 +196,9 @@ jobs:
             release/*.rpm
             release/*.AppImage
             release/*.tar.gz
+            release/*-setup.exe
+            release/*.zip
+            release/latest.yml
             release/latest-linux.yml
             release/*.blockmap
             release/SBOM.cdx.json
