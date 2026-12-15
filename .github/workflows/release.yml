@@ -164,28 +164,28 @@ jobs:
 
       - name: Prepare dynamic release notes
         run: |
-          node -e "
-            const fs = require('fs');
-            const rawTag = (process.env.GITHUB_REF_NAME || '').replace(/^v/i, '').trim();
-            const changelog = fs.existsSync('CHANGELOG.md') ? fs.readFileSync('CHANGELOG.md', 'utf8') : '';
-            const escaped = rawTag.replace(/[.*+?^\${}()|[\]\\]/g, '\\$&');
-            let body = '';
-            if (rawTag && changelog) {
-              const m = changelog.match(new RegExp('^##\\\\s+\\\\[?v?' + escaped + '\\\\]?.*$', 'm'));
-              if (m && m.index !== undefined) {
-                const rest = changelog.slice(m.index);
-                const next = rest.slice(m[0].length).search(/^##\\s+/m);
-                body = (next < 0 ? rest : rest.slice(0, m[0].length + next)).trim();
-              }
+          node <<'NODE'
+          const fs = require('fs');
+          const rawTag = (process.env.GITHUB_REF_NAME || '').replace(/^v/i, '').trim();
+          const changelog = fs.existsSync('CHANGELOG.md') ? fs.readFileSync('CHANGELOG.md', 'utf8') : '';
+          const escaped = rawTag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          let body = '';
+          if (rawTag && changelog) {
+            const m = changelog.match(new RegExp('^##\\s+\\[?v?' + escaped + '\\]?.*$', 'm'));
+            if (m && m.index !== undefined) {
+              const rest = changelog.slice(m.index);
+              const next = rest.slice(m[0].length).search(/^##\s+/m);
+              body = (next < 0 ? rest : rest.slice(0, m[0].length + next)).trim();
             }
-            if (!body && rawTag && fs.existsSync('docs/release/RELEASE_NOTES_' + rawTag + '.md')) {
-              body = fs.readFileSync('docs/release/RELEASE_NOTES_' + rawTag + '.md', 'utf8');
-            }
-            if (!body) {
-              body = '# Styopify ' + (process.env.GITHUB_REF_NAME || 'Release') + '\\n\\nDesktop packages and auto-updater manifests built from source.';
-            }
-            fs.writeFileSync('release/RELEASE_NOTES.md', body + '\n', 'utf8');
-          "
+          }
+          if (!body && rawTag && fs.existsSync('docs/release/RELEASE_NOTES_' + rawTag + '.md')) {
+            body = fs.readFileSync('docs/release/RELEASE_NOTES_' + rawTag + '.md', 'utf8');
+          }
+          if (!body) {
+            body = '# Styopify ' + (process.env.GITHUB_REF_NAME || 'Release') + '\n\nDesktop packages and auto-updater manifests built from source.';
+          }
+          fs.writeFileSync('release/RELEASE_NOTES.md', body + '\n', 'utf8');
+          NODE
 
       - name: Publish release
         uses: softprops/action-gh-release@v3
