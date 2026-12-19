@@ -98,7 +98,7 @@ appImage:
   artifactName: Styopify-${version}-linux-x64.${ext}
 win:
   icon: build/icon.ico
-  signAndEditExecutable: false
+  signExecutable: false
   artifactName: Styopify-${version}-win-${arch}.${ext}
   target:
     - target: nsis

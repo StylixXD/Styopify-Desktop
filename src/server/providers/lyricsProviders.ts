@@ -1628,7 +1628,7 @@ export async function translateLyricsLines(
     }
     const segments = Array.isArray((res.data as unknown[])[0]) ? ((res.data as unknown[])[0] as unknown[][]) : [];
     const combined = segments.map((seg) => (typeof seg?.[0] === 'string' ? seg[0] : '')).join('');
-    const split = combined.split('\n');
+    const split = combined.split(/\r?\n/);
     for (let j = 0; j < chunk.length; j++) {
       results.push((split[j] || '').trim());
     }

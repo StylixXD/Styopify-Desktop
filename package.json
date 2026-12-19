@@ -21,7 +21,7 @@
   },
   "scripts": {
     "dev": "tsx server.ts",
-    "start": "NODE_ENV=production tsx server.ts",
+    "start": "node -e \"process.env.NODE_ENV='production'; import('node:child_process').then(({spawn})=>{const c=spawn(process.execPath,['--import','tsx','server.ts'],{stdio:'inherit',env:process.env});c.on('exit',code=>process.exit(code??0));})\"",
     "build": "vite build",
     "build:server": "esbuild server.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist-server/server.mjs --external:vite --banner:js=\"import { createRequire as __styopifyCreateRequire } from 'node:module'; const require = __styopifyCreateRequire(import.meta.url);\"",
     "build:updater": "esbuild electron/updaterRuntime.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist-server/updater.mjs --external:electron --banner:js=\"import { createRequire as __styopifyUpdaterRequire } from 'node:module'; const require = __styopifyUpdaterRequire(import.meta.url);\"",
@@ -35,7 +35,7 @@
     "lint": "tsc --noEmit",
     "typecheck": "tsc --noEmit",
     "sbom": "npm sbom --sbom-format cyclonedx > SBOM.cdx.json",
-    "clean": "rm -rf dist dist-server release",
+    "clean": "node -e \"const fs=require('node:fs');for(const d of['dist','dist-server','release'])fs.rmSync(d,{recursive:true,force:true});\"",
     "dist:all": "npm run build:desktop && electron-builder --linux deb rpm AppImage tar.gz --win nsis zip --publish never"
   },
   "dependencies": {

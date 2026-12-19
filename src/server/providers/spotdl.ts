@@ -69,6 +69,45 @@ async function checkBinary(bin: string, flag = '--version'): Promise<boolean> {
   }
 }
 
+async function checkAnyBinary(candidates: string[], flag = '--version'): Promise<boolean> {
+  for (const bin of candidates) {
+    if ((path.isAbsolute(bin) || bin.includes(path.sep)) && !fs.existsSync(bin)) {
+      continue;
+    }
+    if (await checkBinary(bin, flag)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function buildAuxBinaryCandidates(baseName: string, envVarName: string): string[] {
+  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  const exe = process.platform === 'win32' ? `${baseName}.exe` : baseName;
+  const candidates: string[] = [];
+  if (process.env[envVarName]?.trim()) {
+    candidates.push(process.env[envVarName]!.trim());
+  }
+  if (resourcesPath) {
+    candidates.push(path.join(resourcesPath, 'bin', exe));
+  }
+  candidates.push(path.resolve(process.cwd(), 'bin', exe));
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA || '';
+    const userProfile = process.env.USERPROFILE || '';
+    if (localAppData) {
+      candidates.push(path.join(localAppData, 'Microsoft', 'WinGet', 'Links', exe));
+    }
+    if (userProfile) {
+      candidates.push(path.join(userProfile, 'scoop', 'shims', exe));
+    }
+    candidates.push(path.join('C:\\ProgramData\\chocolatey\\bin', exe), exe, baseName);
+  } else {
+    candidates.push(`/usr/bin/${baseName}`, `/usr/local/bin/${baseName}`, baseName);
+  }
+  return Array.from(new Set(candidates.filter(Boolean)));
+}
+
 export async function detectSpotdlTools(forceRefresh = false): Promise<{
   ffmpeg: boolean;
   ffmpegPath: string | null;
@@ -90,12 +129,8 @@ export async function detectSpotdlTools(forceRefresh = false): Promise<{
     };
   }
   const [ytDlp, spotdlCli] = await Promise.all([
-    checkBinary(process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp', '--version').then((ok) =>
-      ok ? true : checkBinary('yt-dlp', '--version')
-    ),
-    checkBinary(process.platform === 'win32' ? 'spotdl.exe' : 'spotdl', '--version').then((ok) =>
-      ok ? true : checkBinary('spotdl', '--version')
-    ),
+    checkAnyBinary(buildAuxBinaryCandidates('yt-dlp', 'YTDLP_PATH'), '--version'),
+    checkAnyBinary(buildAuxBinaryCandidates('spotdl', 'SPOTDL_PATH'), '--version'),
   ]);
   cachedAuxiliaryTools = { ytDlp, spotdlCli, checkedAt: now };
   return {

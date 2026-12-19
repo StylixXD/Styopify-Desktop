@@ -4,7 +4,7 @@ Current platform, security, and feature constraints in Styopify 1.0.0:
 
 ## Platform and packaging
 
-- **Linux x64 only.** This release ships `.deb`, `.rpm`, `.AppImage`, and `.tar.gz` packages for x64 Linux. ARM64 and other desktop platforms are not part of this release.
+- **Linux and Windows x64 only.** This release ships `.deb`, `.rpm`, `.AppImage`, and `.tar.gz` packages for x64 Linux, plus NSIS installer and portable `.zip` packages for x64 Windows. ARM64 and macOS builds are not part of this release.
 - **RPM runtime testing pending.** The `.deb` and `.AppImage` builds are smoke-tested on Ubuntu-family systems; the CI-built `.rpm` package has not yet been runtime-verified on a physical Fedora/RHEL host.
 - **No code signing.** Some Linux package managers and desktop environments may warn about unsigned artifacts. Verify `SHA256SUMS.txt` before installing.
 - **AppImage may need FUSE.** On systems without FUSE 2, run the AppImage with
@@ -59,7 +59,7 @@ Current platform, security, and feature constraints in Styopify 1.0.0:
 - **Audio output depends on the OS and device.** `setSinkId` support varies by
   Electron/OS audio backend. Bluetooth and exotic devices may behave differently.
 - **No mobile or web build.** This repository targets the Electron desktop app.
-- **No automatic update mechanism.** Users install new releases manually.
+- **Limited in-app auto-updates.** AppImage builds support in-app updates via `electron-updater`. `.deb`, `.rpm`, `.tar.gz`, and unsigned Windows installs notify you when a new release is available and link to the GitHub Releases download page.
 - **No telemetry or crash reporting.** Bugs must be reported with logs.
 
 ## Testing
